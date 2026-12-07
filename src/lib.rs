@@ -6,6 +6,7 @@
 pub mod av_keys;
 pub mod extract;
 pub mod flac;
+pub mod gif;
 pub mod id3;
 pub mod isobmff;
 pub mod jpeg;

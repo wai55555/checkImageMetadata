@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::record::{self, RecordView};
-use crate::{flac, id3, isobmff, jpeg, matroska, ogg, output, png, riff, tiff, xmp};
+use crate::{flac, gif, id3, isobmff, jpeg, matroska, ogg, output, png, riff, tiff, xmp};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StealthPolicy {
@@ -176,6 +176,7 @@ fn format_of(bytes: &[u8]) -> Option<Format> {
             .or_else(|| flac::detect(bytes))
             .or_else(|| ogg::detect(bytes))
             .or_else(|| riff::detect(bytes))
+            .or_else(|| gif::detect(bytes))
             .or_else(|| {
                 (id3::starts_with_tag(bytes) || id3::looks_like_mpeg_audio(bytes))
                     .then_some(Format::Mp3)
@@ -362,7 +363,8 @@ pub fn scan_file(
         | Format::Vorbis
         | Format::Mp3
         | Format::Wav
-        | Format::Aiff => {
+        | Format::Aiff
+        | Format::Gif => {
             if let Some((records, incomplete)) = av_records(&mmap, format) {
                 for record in &records {
                     sink.on_record(record);
@@ -371,8 +373,6 @@ pub fn scan_file(
                 set_av_completion(&mut outcome, incomplete);
             }
         }
-        // 以降の形式は各 Phase で検出を追加する。
-        _ => {}
     }
     Ok(outcome)
 }
@@ -400,6 +400,7 @@ fn av_records(
         Format::Wav | Format::Aiff => {
             riff::scan(mmap).map(|scan| (scan.records, scan.incomplete))
         }
+        Format::Gif => gif::scan(mmap).map(|scan| (scan.records, scan.incomplete)),
         _ => None,
     }
 }
@@ -1281,7 +1282,8 @@ fn extract_universal_metadata<W: Write + ?Sized>(
         | Format::Vorbis
         | Format::Mp3
         | Format::Wav
-        | Format::Aiff => {
+        | Format::Aiff
+        | Format::Gif => {
             let (record_count, incomplete) =
                 extract_av_metadata(&mmap, &display_path, format, writer)?;
             let mut outcome = ScanOutcome {
@@ -1292,11 +1294,6 @@ fn extract_universal_metadata<W: Write + ?Sized>(
             set_av_completion(&mut outcome, incomplete);
             Ok(outcome)
         }
-        // 以降の形式は各 Phase で検出と出力を追加する。
-        _ => Ok(ScanOutcome {
-            format: Some(format),
-            ..ScanOutcome::default()
-        }),
     }
 }
 
