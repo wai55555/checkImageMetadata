@@ -51,7 +51,7 @@ const fn entry(key: &'static str, label: &'static str, role: AvKeyRole) -> AvKey
 use AvKeyRole::{Ancillary, Generation, Workflow};
 
 /// 登録表の正本。生成キー → workflow キー → 付随キーの順に並べる。
-static AV_KEYS: [AvKeyEntry; 55] = [
+static AV_KEYS: [AvKeyEntry; 57] = [
     // 生成キー。
     entry("prompt", "prompt", Generation),
     entry("parameters", "Stable Diffusion (A1111)", Generation),
@@ -95,6 +95,8 @@ static AV_KEYS: [AvKeyEntry; 55] = [
     entry("keywords", "Keywords", Ancillary),
     entry("location", "Location", Ancillary),
     entry("vendor", "Vendor", Ancillary),
+    entry("muxingapp", "Muxing App", Ancillary),
+    entry("writingapp", "Writing App", Ancillary),
     // QuickTime / iTunes の ©xxx 表記。
     entry("\u{a9}cmt", "Comment", Ancillary),
     entry("\u{a9}des", "Description", Ancillary),

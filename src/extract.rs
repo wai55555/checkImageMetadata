@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::record::{self, RecordView};
-use crate::{isobmff, jpeg, output, png, tiff, xmp};
+use crate::{isobmff, jpeg, matroska, output, png, tiff, xmp};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StealthPolicy {
@@ -170,7 +170,7 @@ fn format_of(bytes: &[u8]) -> Option<Format> {
     } else if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
         Some(Format::Jpeg)
     } else {
-        isobmff::detect(bytes)
+        isobmff::detect(bytes).or_else(|| matroska::detect(bytes))
     }
 }
 
@@ -343,19 +343,39 @@ pub fn scan_file(
                 outcome.record_count += 1;
             }
         }
-        Format::Mp4 | Format::Mov | Format::M4a => {
-            if let Some(scan) = isobmff::scan(&mmap) {
-                for record in &scan.records {
+        Format::Mp4
+        | Format::Mov
+        | Format::M4a
+        | Format::Mkv
+        | Format::Webm => {
+            if let Some((records, incomplete)) = av_records(&mmap, format) {
+                for record in &records {
                     sink.on_record(record);
                     outcome.record_count += 1;
                 }
-                set_av_completion(&mut outcome, scan.incomplete);
+                set_av_completion(&mut outcome, incomplete);
             }
         }
         // 以降の形式は各 Phase で検出を追加する。
         _ => {}
     }
     Ok(outcome)
+}
+
+/// AV 形式のレコードと未完状態を返す。未対応の AV 形式は None。
+fn av_records(
+    mmap: &[u8],
+    format: Format,
+) -> Option<(Vec<RecordView<'static>>, Option<ScanIncompleteReason>)> {
+    match format {
+        Format::Mp4 | Format::Mov | Format::M4a => {
+            isobmff::scan(mmap).map(|scan| (scan.records, scan.incomplete))
+        }
+        Format::Mkv | Format::Webm => {
+            matroska::scan(mmap).map(|scan| (scan.records, scan.incomplete))
+        }
+        _ => None,
+    }
 }
 
 /// AV 形式の未完状態を `ScanOutcome` へ反映する（仕様書 §6.4.6）。
@@ -1116,12 +1136,12 @@ fn extract_av_metadata<W: Write + ?Sized>(
     format: Format,
     writer: &mut W,
 ) -> Result<(usize, Option<ScanIncompleteReason>), ScanError> {
-    let Some(scan) = isobmff::scan(mmap) else {
+    let Some((records, incomplete)) = av_records(mmap, format) else {
         return Ok((0, None));
     };
     writeln!(writer, "=== {} File: {} ===", format.name(), path)?;
     let mut sink = output::TextSink::default();
-    for record in scan.records {
+    for record in records {
         sink.push_record(record);
     }
     let found = !sink.is_empty();
@@ -1130,11 +1150,11 @@ fn extract_av_metadata<W: Write + ?Sized>(
     if !found {
         writeln!(writer, "(No metadata detected)")?;
     }
-    if let Some(reason) = scan.incomplete {
+    if let Some(reason) = incomplete {
         // 未完表示行は新形式（AV）でのみ出す（仕様書 §6.4.6 / §6.4.7）。
         writeln!(writer, "(Scan incomplete: {})", reason.as_str())?;
     }
-    Ok((record_count, scan.incomplete))
+    Ok((record_count, incomplete))
 }
 
 fn extract_exif_metadata<W: Write + ?Sized>(
@@ -1225,8 +1245,13 @@ fn extract_universal_metadata<W: Write + ?Sized>(
                 ..ScanOutcome::default()
             })
         }
-        Format::Mp4 | Format::Mov | Format::M4a => {
-            let (record_count, incomplete) = extract_av_metadata(&mmap, &display_path, format, writer)?;
+        Format::Mp4
+        | Format::Mov
+        | Format::M4a
+        | Format::Mkv
+        | Format::Webm => {
+            let (record_count, incomplete) =
+                extract_av_metadata(&mmap, &display_path, format, writer)?;
             let mut outcome = ScanOutcome {
                 format: Some(format),
                 record_count,

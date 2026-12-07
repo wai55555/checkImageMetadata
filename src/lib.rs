@@ -8,6 +8,7 @@ pub mod extract;
 pub mod isobmff;
 pub mod jpeg;
 pub mod keywords;
+pub mod matroska;
 pub mod output;
 pub mod png;
 pub mod record;
