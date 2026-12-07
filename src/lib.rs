@@ -15,6 +15,7 @@ pub mod ogg;
 pub mod output;
 pub mod png;
 pub mod record;
+pub mod riff;
 mod shift_jis;
 pub mod tiff;
 mod vorbis_comment;

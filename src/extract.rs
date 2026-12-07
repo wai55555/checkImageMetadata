@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::record::{self, RecordView};
-use crate::{flac, id3, isobmff, jpeg, matroska, ogg, output, png, tiff, xmp};
+use crate::{flac, id3, isobmff, jpeg, matroska, ogg, output, png, riff, tiff, xmp};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StealthPolicy {
@@ -175,6 +175,7 @@ fn format_of(bytes: &[u8]) -> Option<Format> {
             // ID3 前置の FLAC 判定を先に通し、そのうえで MP3 を判定する。
             .or_else(|| flac::detect(bytes))
             .or_else(|| ogg::detect(bytes))
+            .or_else(|| riff::detect(bytes))
             .or_else(|| {
                 (id3::starts_with_tag(bytes) || id3::looks_like_mpeg_audio(bytes))
                     .then_some(Format::Mp3)
@@ -359,7 +360,9 @@ pub fn scan_file(
         | Format::Flac
         | Format::Opus
         | Format::Vorbis
-        | Format::Mp3 => {
+        | Format::Mp3
+        | Format::Wav
+        | Format::Aiff => {
             if let Some((records, incomplete)) = av_records(&mmap, format) {
                 for record in &records {
                     sink.on_record(record);
@@ -393,6 +396,9 @@ fn av_records(
         Format::Mp3 => {
             let scan = id3::scan_mp3(mmap);
             Some((scan.records, scan.incomplete))
+        }
+        Format::Wav | Format::Aiff => {
+            riff::scan(mmap).map(|scan| (scan.records, scan.incomplete))
         }
         _ => None,
     }
@@ -1273,7 +1279,9 @@ fn extract_universal_metadata<W: Write + ?Sized>(
         | Format::Flac
         | Format::Opus
         | Format::Vorbis
-        | Format::Mp3 => {
+        | Format::Mp3
+        | Format::Wav
+        | Format::Aiff => {
             let (record_count, incomplete) =
                 extract_av_metadata(&mmap, &display_path, format, writer)?;
             let mut outcome = ScanOutcome {
