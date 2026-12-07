@@ -63,7 +63,7 @@ pub const AV_FALLBACK_UNPROVEN: &str = "av-fallback-unproven";
 /// 対象 → 付帯」の固定順とする。付帯の値（ファイル由来の任意文字列）は
 /// `;` と制御文字を取り除いてから入れ、置換が起きた場合は `sanitized` を
 /// 付帯の末尾に足す。本文（body）側は raw のまま変えない。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DetailTokens {
     tokens: Vec<String>,
     sanitized: bool,

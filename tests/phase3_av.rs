@@ -286,12 +286,14 @@ fn scan_file_reports_incomplete_for_a_recovered_flac() {
 
 #[test]
 fn scan_file_does_not_treat_a_plain_id3_file_as_flac() {
+    // ID3 タグ付きでも `fLaC` が続かないファイルは FLAC ではない（MP3 として扱う）。
     let mut file = id3_tag(&id3_frame(b"TIT2", &[3, b'x']));
     file.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
     let fixture = TempFixture::new("mp3", &file);
     let mut sink = CollectSink::default();
     let outcome = scan_file(&fixture.path, &ScanOptions::default(), &mut sink).unwrap();
-    assert_eq!(outcome.format, None);
+    assert_eq!(outcome.format, Some(Format::Mp3));
     assert_eq!(outcome.completion, ScanCompletion::Complete);
-    assert!(sink.records.is_empty());
+    assert_eq!(sink.records.len(), 1);
+    assert_eq!(sink.records[0].0, Source::Id3);
 }

@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::record::{self, RecordView};
-use crate::{flac, isobmff, jpeg, matroska, output, png, tiff, xmp};
+use crate::{flac, id3, isobmff, jpeg, matroska, ogg, output, png, tiff, xmp};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StealthPolicy {
@@ -172,7 +172,13 @@ fn format_of(bytes: &[u8]) -> Option<Format> {
     } else {
         isobmff::detect(bytes)
             .or_else(|| matroska::detect(bytes))
+            // ID3 前置の FLAC 判定を先に通し、そのうえで MP3 を判定する。
             .or_else(|| flac::detect(bytes))
+            .or_else(|| ogg::detect(bytes))
+            .or_else(|| {
+                (id3::starts_with_tag(bytes) || id3::looks_like_mpeg_audio(bytes))
+                    .then_some(Format::Mp3)
+            })
     }
 }
 
@@ -350,7 +356,10 @@ pub fn scan_file(
         | Format::M4a
         | Format::Mkv
         | Format::Webm
-        | Format::Flac => {
+        | Format::Flac
+        | Format::Opus
+        | Format::Vorbis
+        | Format::Mp3 => {
             if let Some((records, incomplete)) = av_records(&mmap, format) {
                 for record in &records {
                     sink.on_record(record);
@@ -378,6 +387,13 @@ fn av_records(
             matroska::scan(mmap).map(|scan| (scan.records, scan.incomplete))
         }
         Format::Flac => flac::scan(mmap).map(|scan| (scan.records, scan.incomplete)),
+        Format::Opus | Format::Vorbis => {
+            ogg::scan(mmap).map(|scan| (scan.records, scan.incomplete))
+        }
+        Format::Mp3 => {
+            let scan = id3::scan_mp3(mmap);
+            Some((scan.records, scan.incomplete))
+        }
         _ => None,
     }
 }
@@ -1254,7 +1270,10 @@ fn extract_universal_metadata<W: Write + ?Sized>(
         | Format::M4a
         | Format::Mkv
         | Format::Webm
-        | Format::Flac => {
+        | Format::Flac
+        | Format::Opus
+        | Format::Vorbis
+        | Format::Mp3 => {
             let (record_count, incomplete) =
                 extract_av_metadata(&mmap, &display_path, format, writer)?;
             let mut outcome = ScanOutcome {
