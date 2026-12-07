@@ -531,12 +531,19 @@ impl<'a> Walker<'a> {
         }
 
         if &item.kind == b"----" {
-            self.emit_freeform(mean.as_deref(), name.as_deref(), &datas);
+            if !self.emit_freeform(mean.as_deref(), name.as_deref(), &datas) && !datas.is_empty() {
+                // キーを持たない freeform 項の data は読めていない。
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+            }
             return;
         }
 
         let key_name = self.resolve_item_key(&item.kind);
         let Some(key_name) = key_name else {
+            // キーを解決できない項の data は落とすため、未完として報告する。
+            if !datas.is_empty() {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+            }
             return;
         };
         for data in &datas {
@@ -562,15 +569,18 @@ impl<'a> Walker<'a> {
     }
 
     /// freeform 項（`----`）。`mean`（名前空間）／`name`（キー名）／`data`。
-    fn emit_freeform(&mut self, mean: Option<&str>, name: Option<&str>, datas: &[DataValue]) {
+    ///
+    /// キーを決められず1件もレコード化しなかった場合は false を返す。
+    fn emit_freeform(&mut self, mean: Option<&str>, name: Option<&str>, datas: &[DataValue]) -> bool {
         let key_name = match (name, mean) {
             (Some(name), _) if !name.is_empty() => name.to_owned(),
             (_, Some(mean)) if !mean.is_empty() => mean.to_owned(),
-            _ => return,
+            _ => return false,
         };
         for data in datas {
             self.emit_value(&key_name, data, mean);
         }
+        true
     }
 
     /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
@@ -622,11 +632,30 @@ impl<'a> Walker<'a> {
             return;
         }
         // 仕様どおりサイズが4バイトヘッダを含む形を先に試し、実在の書き手の多数派で
-        // ある「サイズ＝テキスト長」の形へフォールバックする（両者は排他に解析できる）。
-        let entries = parse_user_data_entries(payload, true)
-            .or_else(|| parse_user_data_entries(payload, false));
+        // ある「サイズ＝テキスト長」の形へフォールバックする。両方が解析できる場合は、
+        // 仕様形だけが空エントリ（ヌルパディング）を挟むときは「サイズ＝テキスト長」を
+        // 採る（テキスト末尾が `00 04 .. ..` のときに仕様形が誤って通るため）。
+        let spec_form = parse_user_data_entries(payload, true);
+        let length_form = parse_user_data_entries(payload, false);
+        let entries = match (spec_form, length_form) {
+            (Some(spec), Some(length)) => {
+                let spec_has_empty = spec.iter().any(|(_, text)| text.is_empty());
+                let length_has_empty = length.iter().any(|(_, text)| text.is_empty());
+                if spec_has_empty && !length_has_empty {
+                    Some(length)
+                } else {
+                    Some(spec)
+                }
+            }
+            (Some(spec), None) => Some(spec),
+            (None, Some(length)) => Some(length),
+            (None, None) => None,
+        };
         if let Some(entries) = entries {
             for (language, text) in entries {
+                if text.is_empty() {
+                    continue;
+                }
                 self.emit_legacy_entry(&key, language, text);
             }
             return;
@@ -745,6 +774,8 @@ fn decode_value(data_type: u32, value: &[u8]) -> Option<String> {
 }
 
 fn decode_utf16be(bytes: &[u8]) -> String {
+    // 先頭の BOM は本文ではないため取り除く（旧式 udta 経路と同じ扱い）。
+    let bytes = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
     let units: Vec<u16> = bytes
         .chunks_exact(2)
         .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
@@ -806,10 +837,8 @@ fn parse_user_data_entries(
             size
         };
         let text = payload.get(cursor + 4..(cursor + 4).checked_add(text_len)?)?;
-        // 空エントリ（2件目以降のヌルパディング等）は値として扱わない。
-        if !text.is_empty() {
-            entries.push((language, text));
-        }
+        // 空エントリも返す（どちらの形式で読むかの判定に使う。記録時は捨てる）。
+        entries.push((language, text));
         cursor += 4 + text_len;
     }
     Some(entries)
@@ -923,7 +952,7 @@ fn own_record(record: &RecordView<'_>) -> RecordView<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, scan, IsobmffScan, MAX_BLOCK_BYTES, XMP_UUID};
+    use super::{detect, scan, IsobmffScan, MAX_ATOM_STEPS, MAX_BLOCK_BYTES, XMP_UUID};
     use crate::extract::{Format, ScanIncompleteReason};
     use crate::record::{Source, AV_FALLBACK_UNPROVEN};
 
@@ -1511,9 +1540,13 @@ mod tests {
         file.extend_from_slice(&atom(b"moov", &atom(b"udta", &second_meta)));
 
         let scan = super::scan(&file).expect("isobmff");
-        // 古い keys で解決されないこと（レコードにならない）。
+        // 古い keys で解決されないこと（レコードにならない）。キーを解決できない項の
+        // data は落とすため未完となる。
         assert_eq!(bodies(&scan), ["first meta"]);
-        assert_eq!(scan.incomplete, None);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     // ---- 復旧印のスコープ ----
@@ -1593,6 +1626,77 @@ mod tests {
         let scan = super::scan(&file).expect("isobmff");
         assert_eq!(bodies(&scan), ["kept prompt"]);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn an_item_key_that_cannot_be_resolved_is_reported_incomplete() {
+        // keys は 1 件だけなのに項番 3 を指す項がある。
+        let file = mdta_file(
+            &["prompt"],
+            vec![
+                mdta_item(1, vec![data_atom(1, b"first")]),
+                mdta_item(3, vec![data_atom(1, b"orphan")]),
+            ],
+        );
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["first"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn a_freeform_item_without_mean_and_name_is_reported_incomplete() {
+        let mut item = b"----".to_vec();
+        let payload = data_atom(1, b"orphan freeform");
+        // サイズと種別を書く。
+        item.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        item.extend_from_slice(&payload);
+        let file = mp4(
+            b"isom",
+            vec![atom(
+                b"moov",
+                &atom(b"udta", &iso_meta(vec![keys_atom(&[]), ilst(vec![item])])),
+            )],
+        );
+        let scan = super::scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn a_utf16be_value_loses_its_byte_order_mark() {
+        let mut value = vec![0xFE, 0xFF];
+        for unit in "prompt".encode_utf16() {
+            value.extend_from_slice(&unit.to_be_bytes());
+        }
+        let file = mdta_file(
+            &["prompt"],
+            vec![mdta_item(1, vec![data_atom(2, &value)])],
+        );
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["prompt"]);
+    }
+
+    #[test]
+    fn legacy_text_ending_with_a_fake_entry_header_is_not_truncated() {
+        // 「サイズ＝テキスト長」形式で、テキスト末尾が 00 04 xx xx。
+        let text: &[u8] = b"a title\x00\x04\x00\x00";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&0x55C4u16.to_be_bytes());
+        payload.extend_from_slice(text);
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9nam", &payload)))],
+        );
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.records[0].body.as_bytes(), text);
     }
 
     // ---- XMP ----
@@ -1795,6 +1899,21 @@ mod tests {
         }
         let file = mp4(b"isom", vec![atom(b"moov", &payload)]);
         let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn an_atom_walk_that_reaches_the_step_limit_stops_as_incomplete() {
+        // 8 バイトの free atom を歩数上限より多く並べる。
+        let atoms = MAX_ATOM_STEPS + 1;
+        let mut file = ftyp(b"isom");
+        file.reserve(atoms * 8);
+        for _ in 0..atoms {
+            file.extend_from_slice(&8u32.to_be_bytes());
+            file.extend_from_slice(b"free");
+        }
+        let scan = super::scan(&file).expect("isobmff");
         assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }

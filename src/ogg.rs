@@ -207,10 +207,21 @@ impl Walker {
         }
     }
 
-    fn stream_position(&mut self, serial: u32) -> usize {
-        if let Some(position) = self.stream_index.get(&serial) {
-            return *position;
+    fn stream_position(&mut self, serial: u32, beginning_of_stream: bool) -> usize {
+        if let Some(position) = self.stream_index.get(&serial).copied() {
+            if beginning_of_stream
+                && (self.streams[position].1.packets > 0 || self.streams[position].1.done)
+            {
+                // 完了したストリームと同じシリアルで開始ページが再出現した場合は、
+                // 連結された新しい論理ストリームとして扱う。
+                return self.push_stream(serial);
+            }
+            return position;
         }
+        self.push_stream(serial)
+    }
+
+    fn push_stream(&mut self, serial: u32) -> usize {
         let index = self.next_stream_index;
         self.next_stream_index += 1;
         self.streams.push((
@@ -229,7 +240,8 @@ impl Walker {
     }
 
     fn handle_page(&mut self, page: &Page<'_>) {
-        let position = self.stream_position(page.serial);
+        let beginning_of_stream = page.header_type & 0x02 != 0;
+        let position = self.stream_position(page.serial, beginning_of_stream);
         if self.streams[position].1.done {
             return;
         }
@@ -321,10 +333,16 @@ impl Walker {
     /// 走査の終了処理。対象ストリームのコメントに到達できなかった場合は未完。
     fn finish(&mut self) {
         let unreached = self.streams.iter().any(|(_, state)| {
-            !state.done && matches!(state.kind, StreamKind::Opus | StreamKind::Vorbis)
+            if state.done {
+                return false;
+            }
+            // 識別ヘッダまでは読めたがコメントに届いていない、または識別ヘッダ自体が
+            // パケットの途中で切れている（種別が未判定のまま）。
+            matches!(state.kind, StreamKind::Opus | StreamKind::Vorbis)
+                || !state.partial.is_empty()
+                || state.packets == 0
         });
         if unreached {
-            // 識別ヘッダまでは読めたが、コメントまで届いていない。
             self.mark(ScanIncompleteReason::StructureUnresolved);
         }
     }
@@ -616,6 +634,44 @@ mod tests {
             elapsed.as_secs() < 10,
             "stream lookup took {elapsed:?} for {pages} pages"
         );
+    }
+
+    #[test]
+    fn a_truncated_identification_header_of_a_later_stream_is_incomplete() {
+        // 2 番目のチェーンの先頭パケット（OpusHead）が途中で切れている。
+        let mut file = opus_file("vendor", &["prompt=first"]);
+        // lacing 255 のみ＝パケットが終端しないまま次ページが無い。
+        let mut body = b"Opus".to_vec();
+        body.resize(255, 0);
+        file.extend_from_slice(&page(0x6000, 0x02, &[255], &body));
+        let scan = scan(&file).expect("ogg");
+        assert_eq!(bodies(&scan), ["vendor", "first"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn chained_streams_reusing_a_serial_number_are_both_read() {
+        // 同じシリアル番号で Opus と Vorbis を連結する。
+        let mut file = opus_file("opus vendor", &["prompt=opus"]);
+        file.extend_from_slice(&vorbis_file("vorbis vendor", &["prompt=vorbis"]));
+        let scan = scan(&file).expect("ogg");
+        assert_eq!(
+            bodies(&scan),
+            ["opus vendor", "opus", "vorbis vendor", "vorbis"]
+        );
+        assert_eq!(
+            details(&scan),
+            [
+                Some("stream=0"),
+                Some("stream=0"),
+                Some("stream=1"),
+                Some("stream=1")
+            ]
+        );
+        assert_eq!(scan.incomplete, None);
     }
 
     #[test]

@@ -51,7 +51,7 @@ const fn entry(key: &'static str, label: &'static str, role: AvKeyRole) -> AvKey
 use AvKeyRole::{Ancillary, Generation, Workflow};
 
 /// 登録表の正本。生成キー → workflow キー → 付随キーの順に並べる。
-static AV_KEYS: [AvKeyEntry; 57] = [
+static AV_KEYS: [AvKeyEntry; 58] = [
     // 生成キー。
     entry("prompt", "prompt", Generation),
     entry("parameters", "Stable Diffusion (A1111)", Generation),
@@ -82,6 +82,7 @@ static AV_KEYS: [AvKeyEntry; 57] = [
     entry("album", "Album", Ancillary),
     entry("album_artist", "Album Artist", Ancillary),
     entry("encoder", "Encoder", Ancillary),
+    entry("encoded_by", "Encoded By", Ancillary),
     entry("model", "Model", Ancillary),
     entry("software", "Software", Ancillary),
     entry("make", "Make", Ancillary),

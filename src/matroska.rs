@@ -71,7 +71,7 @@ const SEGMENT_CHILD_IDS: [u64; 9] = [
 
 /// `Info` の子として有効な要素 ID（構造的終端の判定用）。
 const INFO_CHILD_IDS: [u64; 7] = [
-    0x2AD7_B1, // TimestampScale
+    0x002A_D7B1, // TimestampScale
     0x4489,    // Duration
     0x4461,    // DateUTC
     0x73A4,    // SegmentUID
@@ -202,7 +202,11 @@ pub fn scan(bytes: &[u8]) -> Option<MatroskaScan> {
                 None => bytes.len(),
             };
             walker.segment_data_start = data_start;
+            walker.segment_data_end = data_end;
+            let saved_unproven = walker.unproven;
             walker.walk_segment(data_start, data_end);
+            // 復旧印は Segment の外へ持ち越さない。
+            walker.unproven = saved_unproven;
             cursor = data_end;
         } else {
             let Some(end) = payload_end(cursor + element.header_len, element.size, bytes.len()) else {
@@ -295,6 +299,8 @@ struct Walker<'a> {
     unproven: bool,
     /// 構造解析で確定した要素の範囲（フォールバック候補との重なり判定）。
     covered: Vec<(usize, usize)>,
+    /// Segment のデータ終端（SeekHead のジャンプ先をこの範囲に限る）。
+    segment_data_end: usize,
     /// 解析済み `Tags` 要素の開始位置（SeekHead ジャンプとの二重読み防止）。
     parsed_tags: Vec<usize>,
     segment_data_start: usize,
@@ -311,6 +317,7 @@ impl<'a> Walker<'a> {
             covered: Vec::new(),
             parsed_tags: Vec::new(),
             segment_data_start: 0,
+            segment_data_end: 0,
         }
     }
 
@@ -531,7 +538,12 @@ impl<'a> Walker<'a> {
             Some(target) => target,
             None => return,
         };
-        if target >= self.bytes.len() || self.parsed_tags.contains(&target) {
+        // ジャンプ先は Segment のデータ範囲内に限る（範囲外は末尾ゴミや別 Segment）。
+        if target < self.segment_data_start
+            || target >= self.segment_data_end
+            || target >= self.bytes.len()
+            || self.parsed_tags.contains(&target)
+        {
             return;
         }
         let Some(element) = read_element(self.bytes, target, self.bytes.len()) else {
@@ -702,9 +714,13 @@ impl<'a> Walker<'a> {
                 return TargetInfo::None;
             }
             let Some(element) = read_element(self.bytes, cursor, end) else {
+                // 対象情報が読めないままレコードを出すと、Track 限定のタグを
+                // Segment 全体対象のように見せてしまう。
+                self.mark(ScanIncompleteReason::StructureUnresolved);
                 return TargetInfo::None;
             };
             let Some(element_end) = payload_end(cursor + element.header_len, element.size, end) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
                 return TargetInfo::None;
             };
             let payload = &self.bytes[cursor + element.header_len..element_end];
@@ -721,6 +737,7 @@ impl<'a> Walker<'a> {
                 _ => {}
             }
             if element_end <= cursor {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
                 return TargetInfo::None;
             }
             cursor = element_end;
@@ -904,10 +921,14 @@ fn read_uint(payload: &[u8]) -> Option<u64> {
 /// 宣言サイズ内で子が過不足なく解析でき、`Tag`→`SimpleTag` が1件以上あり、
 /// 全ての `TagName` が妥当な UTF-8 で印字可能であること。
 fn validate_tags(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut steps = 0usize;
     let mut cursor = start;
     let mut saw_tag = false;
     let mut saw_simple_tag = false;
     while cursor < end {
+        if !tick_validation(&mut steps) {
+            return false;
+        }
         let Some(element) = read_element(bytes, cursor, end) else {
             return false;
         };
@@ -931,9 +952,13 @@ fn validate_tags(bytes: &[u8], start: usize, end: usize) -> bool {
 }
 
 fn validate_tag(bytes: &[u8], start: usize, end: usize, saw_simple_tag: &mut bool) -> bool {
+    let mut steps = 0usize;
     let mut cursor = start;
     let mut saw_simple_here = false;
     while cursor < end {
+        if !tick_validation(&mut steps) {
+            return false;
+        }
         let Some(element) = read_element(bytes, cursor, end) else {
             return false;
         };
@@ -960,9 +985,12 @@ fn validate_tag(bytes: &[u8], start: usize, end: usize, saw_simple_tag: &mut boo
 }
 
 fn validate_simple_tag(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut steps = 0usize;
     let mut cursor = start;
-    let mut saw_name = false;
     while cursor < end {
+        if !tick_validation(&mut steps) {
+            return false;
+        }
         let Some(element) = read_element(bytes, cursor, end) else {
             return false;
         };
@@ -972,10 +1000,10 @@ fn validate_simple_tag(bytes: &[u8], start: usize, end: usize) -> bool {
         let payload_start = cursor + element.header_len;
         match element.id {
             ID_TAG_NAME => {
+                // 存在する TagName は妥当な UTF-8 で印字可能であること。
                 if !is_printable_name(&bytes[payload_start..element_end]) {
                     return false;
                 }
-                saw_name = true;
             }
             ID_TAG_STRING | ID_TAG_BINARY | ID_TAG_LANGUAGE | ID_VOID | ID_CRC32 => {}
             ID_SIMPLE_TAG => {
@@ -990,7 +1018,16 @@ fn validate_simple_tag(bytes: &[u8], start: usize, end: usize) -> bool {
         }
         cursor = element_end;
     }
-    saw_name
+    true
+}
+
+/// フォールバック候補の検証ウォークの歩数。上限を超えたら候補を棄却する。
+fn tick_validation(steps: &mut usize) -> bool {
+    if *steps >= MAX_ELEMENT_STEPS {
+        return false;
+    }
+    *steps += 1;
+    true
 }
 
 /// TagName が妥当な UTF-8 で印字可能範囲（制御文字なし）か。
@@ -1008,7 +1045,7 @@ fn is_printable_name(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, scan, MatroskaScan, MAX_BLOCK_BYTES};
+    use super::{detect, scan, MatroskaScan, MAX_BLOCK_BYTES, MAX_ELEMENT_STEPS};
     use crate::extract::{Format, ScanIncompleteReason};
     use crate::record::{Source, AV_FALLBACK_UNPROVEN};
 
@@ -1571,6 +1608,131 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_seek_position_outside_the_segment_is_not_used() {
+        // 前の Segment の末尾に本物そっくりの Tags を置き、2 番目の Segment の
+        // SeekHead がそこを指す。範囲外なのでジャンプしない。
+        let decoy_tags = tags(&tag(&simple_tag("PROMPT", "decoy")));
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&element(&ID_SEGMENT, &decoy_tags));
+
+        // 2 番目の Segment。SeekHead の SeekPosition は「Segment データ先頭＋位置」で
+        // 範囲外（負方向）を指す。
+        let seek_id = element(&ID_SEEK_ID, &ID_TAGS);
+        let mut seek = seek_id;
+        seek.extend_from_slice(&element_with_size_length(
+            &ID_SEEK_POSITION,
+            &(u32::MAX as u64 - 8).to_be_bytes(),
+            1,
+        ));
+        let seek = element(&ID_SEEK, &seek);
+        let seek_head = element(&ID_SEEK_HEAD, &seek);
+        let segment_payload = [seek_head, tags(&tag(&simple_tag("WORKFLOW", "real")))].concat();
+        file.extend_from_slice(&element(&ID_SEGMENT, &segment_payload));
+
+        let scan = scan(&file).expect("matroska");
+        assert_eq!(bodies(&scan), ["decoy", "real"]);
+        // 構造で確定した 2 個目の Tags に印が付かない。
+        assert_eq!(scan.records[1].detail, None);
+    }
+
+    #[test]
+    fn a_broken_targets_element_is_reported_incomplete() {
+        // Targets の中身が要素として読めない（ID の途中で終わる）。
+        let mut tag_payload = element(&ID_TARGETS, &[0x63, 0xC5]);
+        tag_payload.extend_from_slice(&element(&ID_SIMPLE_TAG, &{
+            let mut payload = element(&ID_TAG_NAME, b"TITLE");
+            payload.extend_from_slice(&element(&ID_TAG_STRING, b"a title"));
+            payload
+        }));
+        let segment = tags(&element(&ID_TAG, &tag_payload));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&scan), ["a title"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn fallback_records_do_not_mark_a_later_structural_segment() {
+        // 1 番目の Segment は歩行が壊れて Tags をバイト走査で回収する。
+        let mut broken_payload = element(&ID_TIMECODE, &[0]);
+        broken_payload.extend_from_slice(&ID_CLUSTER);
+        broken_payload.extend_from_slice(&vint(usize::MAX / 2, None));
+        broken_payload.extend_from_slice(&tags(&tag(&simple_tag("PROMPT", "recovered"))));
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&element(
+            &ID_SEGMENT,
+            &unknown_size_element(&ID_CLUSTER, &broken_payload),
+        ));
+        // 2 番目の Segment は構造的に正常。
+        file.extend_from_slice(&element(
+            &ID_SEGMENT,
+            &tags(&tag(&simple_tag("WORKFLOW", "structural"))),
+        ));
+
+        let scan = scan(&file).expect("matroska");
+        assert_eq!(bodies(&scan), ["recovered", "structural"]);
+        assert_eq!(
+            scan.records[0].detail.as_deref(),
+            Some(AV_FALLBACK_UNPROVEN)
+        );
+        assert_eq!(scan.records[1].detail, None);
+    }
+
+    #[test]
+    fn a_nameless_nested_simple_tag_does_not_reject_its_fallback_candidate() {
+        // 歩行を壊してフォールバックを走らせる。Tags の中の入れ子 SimpleTag 1 件だけ
+        // TagName を欠く。
+        let unnamed_nested = element(&ID_SIMPLE_TAG, &element(&ID_TAG_STRING, b"nameless"));
+
+        let mut simple = element(&ID_TAG_NAME, b"PROMPT");
+        simple.extend_from_slice(&element(&ID_TAG_STRING, b"kept prompt"));
+        simple.extend_from_slice(&unnamed_nested);
+        let tags_element = tags(&tag(&element(&ID_SIMPLE_TAG, &simple)));
+
+        let mut payload = ID_CLUSTER.to_vec();
+        payload.extend_from_slice(&vint(usize::MAX / 2, None));
+        payload.extend_from_slice(&tags_element);
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&element(
+            &ID_SEGMENT,
+            &unknown_size_element(&ID_CLUSTER, &payload),
+        ));
+        let scan = scan(&file).expect("matroska");
+        assert_eq!(bodies(&scan), ["kept prompt"]);
+        assert_eq!(scan.records[0].detail.as_deref(), Some(AV_FALLBACK_UNPROVEN));
+    }
+
+    #[test]
+    fn a_huge_fake_tags_candidate_is_rejected_without_a_long_validation_walk() {
+        // 2 バイトの Void 子を大量に並べた偽 Tags。検証ウォークは歩数上限で打ち切る。
+        let void_count = 1_200_000usize;
+        let mut payload = Vec::with_capacity(void_count * 2);
+        for _ in 0..void_count {
+            payload.extend_from_slice(&[0xEC, 0x80]);
+        }
+        let fake = element(&ID_TAGS, &payload);
+
+        let mut walk_payload = ID_CLUSTER.to_vec();
+        walk_payload.extend_from_slice(&vint(usize::MAX / 2, None));
+        walk_payload.extend_from_slice(&fake);
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&element(
+            &ID_SEGMENT,
+            &unknown_size_element(&ID_CLUSTER, &walk_payload),
+        ));
+        let started = std::time::Instant::now();
+        let scan = scan(&file).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "validation walk took {:?}",
+            started.elapsed()
+        );
+    }
+
     // ---- 上限 ----
 
     #[test]
@@ -1594,6 +1756,20 @@ mod tests {
         let segment = tags(&tag(&tag_payload));
         let scan = scan(&webm(&segment)).expect("matroska");
         assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn an_element_walk_that_reaches_the_step_limit_stops_as_incomplete() {
+        // 2 バイトの Void 要素を歩数上限より多く並べる。
+        let elements = MAX_ELEMENT_STEPS + 1;
+        let mut segment = Vec::with_capacity(elements * 2);
+        for _ in 0..elements {
+            segment.extend_from_slice(&[0xEC, 0x80]);
+        }
+        let file = webm(&segment);
+        let scan = scan(&file).expect("matroska");
+        assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 

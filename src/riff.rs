@@ -34,6 +34,8 @@ const WAVE_FORM: &[u8; 4] = b"WAVE";
 const BW64_FORM: &[u8; 4] = b"BW64";
 const AIFF_FORM: &[u8; 4] = b"AIFF";
 const UNKNOWN_SIZE: u32 = 0xFFFF_FFFF;
+/// `bext` の固定部（CodingHistory より前）の長さ。
+const BEXT_FIXED_LEN: usize = 602;
 
 /// RIFF / AIFF の走査結果。
 pub struct RiffScan {
@@ -164,7 +166,9 @@ fn read_u32(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
 
 fn scan_wav(bytes: &[u8]) -> RiffScan {
     let mut walker = Walker::new();
-    let mut ds64 = Ds64::default();
+    // `ds64` は本来ファイル先頭にあるが、後方に置かれたファイルでもサイズを読み替え
+    // られるよう、ウォーク前に位置を探しておく。
+    let mut ds64 = find_ds64(bytes).unwrap_or_default();
     let mut cursor = 12usize;
     // 上限は RIFF サイズではなく実ファイル長（画像版 D-25 と同じ）。
     while cursor < bytes.len() {
@@ -238,6 +242,33 @@ fn scan_wav(bytes: &[u8]) -> RiffScan {
         records: walker.records,
         incomplete: walker.incomplete,
     }
+}
+
+/// `ds64` チャンクを探して読む（RF64 / BW64）。ウォーク順に依存しない。
+fn find_ds64(bytes: &[u8]) -> Option<Ds64> {
+    const MAX_CANDIDATES: usize = 16;
+    let mut from = 12usize;
+    for _ in 0..MAX_CANDIDATES {
+        let haystack = bytes.get(from..)?;
+        let offset = memchr::memmem::find(haystack, b"ds64")?;
+        let found = from + offset;
+        // 見つけた位置はチャンク ID の先頭。直後の4バイトがサイズ欄。
+        from = found + 4;
+        let Some(size) = read_u32(bytes, found + 4, true) else {
+            continue;
+        };
+        let payload_start = found + 8;
+        let Some(payload) = (size as usize)
+            .checked_add(payload_start)
+            .and_then(|end| bytes.get(payload_start..end))
+        else {
+            continue;
+        };
+        if let Some(parsed) = Ds64::parse(payload) {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 /// AIFF。読むのは `ID3 ` チャンクだけ（チャンクサイズはビッグエンディアン）。
@@ -359,6 +390,10 @@ impl Walker {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
+        if payload.len() < BEXT_FIXED_LEN {
+            // 固定部（602 バイト）が欠けている。読める範囲は返しつつ未完とする。
+            self.mark(ScanIncompleteReason::StructureUnresolved);
+        }
         if let Some(description) = payload.get(0..256) {
             let text = decode_text(description);
             if !text.is_empty() {
@@ -366,7 +401,7 @@ impl Walker {
             }
         }
         // CodingHistory は固定フィールド（602 バイト）以降の可変長テキスト。
-        if let Some(history) = payload.get(602..) {
+        if let Some(history) = payload.get(BEXT_FIXED_LEN..) {
             let text = decode_text(history);
             if !text.is_empty() {
                 self.push_bext_record("coding-history", "coding-history", text);
@@ -414,7 +449,10 @@ fn info_key(id: &[u8; 4]) -> Option<&'static str> {
 }
 
 /// テキストを復号する。UTF-8 を正とし、末尾の NUL パディングは落とす。
-/// 壊れた箇所は Latin-1 として読む（落とさない）。
+///
+/// 壊れた箇所は落とさない。値に有効な UTF-8 の多バイト列が含まれる場合は、壊れた
+/// バイトだけを置換文字にして残りを活かす（lossy）。ASCII と Latin-1 だけの値は
+/// 従来どおり Latin-1 として読む。
 fn decode_text(bytes: &[u8]) -> String {
     let mut end = bytes.len();
     while end > 0 && bytes[end - 1] == 0 {
@@ -423,13 +461,33 @@ fn decode_text(bytes: &[u8]) -> String {
     let bytes = &bytes[..end];
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
+        Err(_) if has_multibyte_utf8(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         Err(_) => bytes.iter().map(|byte| char::from(*byte)).collect(),
     }
 }
 
+/// 有効な UTF-8 の多バイト列を1つ以上含むか。
+fn has_multibyte_utf8(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Err(error) = std::str::from_utf8(rest) {
+        let valid = error.valid_up_to();
+        if rest.get(..valid).is_some_and(|head| head.iter().any(|byte| *byte >= 0x80)) {
+            return true;
+        }
+        match error.error_len() {
+            Some(skip) => match rest.get(valid + skip..) {
+                Some(tail) => rest = tail,
+                None => return false,
+            },
+            None => return false,
+        }
+    }
+    bytes.len() != rest.len() && rest.iter().any(|byte| *byte >= 0x80)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{detect, scan, RiffScan, MAX_BLOCK_BYTES};
+    use super::{detect, scan, RiffScan, MAX_BLOCK_BYTES, MAX_CHUNK_STEPS};
     use crate::extract::{Format, ScanIncompleteReason};
     use crate::record::{RecordView, Source};
 
@@ -702,11 +760,15 @@ mod tests {
     }
 
     #[test]
-    fn short_bext_reports_only_the_fields_it_has() {
+    fn short_bext_is_reported_incomplete() {
+        // 固定部（602 バイト）に満たない bext。読める範囲は返しつつ未完とする。
         let file = wav(&[chunk(b"bext", &[0u8; 100])]);
         let scan = scan(&file).expect("riff");
         assert!(scan.records.is_empty());
-        assert_eq!(scan.incomplete, None);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     // ---- id3 チャンク ----
@@ -811,6 +873,43 @@ mod tests {
         assert_eq!(scan.incomplete, None);
     }
 
+    #[test]
+    fn ds64_placed_after_an_unknown_size_chunk_is_still_used() {
+        // ds64 が LIST の後ろにある RF64。LIST のサイズ欄は 0xFFFFFFFF。
+        let list_payload = info_payload(&[(b"INAM", "after ds64")]);
+        let ds64 = chunk(
+            b"ds64",
+            &ds64_payload(0, &[(b"LIST", list_payload.len() as u64)]),
+        );
+        let file = riff(
+            b"RF64",
+            b"WAVE",
+            &[chunk_with_size(b"LIST", 0xFFFF_FFFF, &list_payload), ds64],
+        );
+        assert!(super::find_ds64(&file).is_some(), "ds64 not found");
+        let scan = scan(&file).expect("riff");
+        assert_eq!(bodies(&scan), ["after ds64"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn info_values_with_one_broken_byte_keep_their_valid_text() {
+        // 有効な UTF-8（日本語）の途中に 1 バイトの不正バイトを挟む。
+        let mut value = "日本語".as_bytes().to_vec();
+        value.push(0x80); // 単独では不正な UTF-8
+        value.extend_from_slice("タイトル".as_bytes());
+        let file = wav(&[chunk(b"LIST", &{
+            let mut payload = b"INFO".to_vec();
+            payload.extend_from_slice(&chunk(b"INAM", &value));
+            payload
+        })]);
+        let scan = scan(&file).expect("riff");
+        let body = bodies(&scan)[0];
+        assert!(body.starts_with("日本語"), "{body}");
+        assert!(body.ends_with("タイトル"), "{body}");
+        assert!(body.contains('\u{FFFD}'), "{body}");
+    }
+
     // ---- 上限 ----
 
     #[test]
@@ -911,6 +1010,21 @@ mod tests {
         let scan = scan(&file).expect("riff");
         assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn a_chunk_walk_that_reaches_the_step_limit_stops_as_incomplete() {
+        // サイズ 0 の JUNK チャンクを歩数上限より多く並べる。
+        let chunks = MAX_CHUNK_STEPS + 1;
+        let mut file = riff(b"RIFF", b"WAVE", &[]);
+        file.reserve(chunks * 8);
+        for _ in 0..chunks {
+            file.extend_from_slice(b"JUNK");
+            file.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let scan = scan(&file).expect("riff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     #[test]

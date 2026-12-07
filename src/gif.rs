@@ -144,37 +144,44 @@ impl Walker {
     fn walk(&mut self, bytes: &[u8], start: usize) {
         let mut cursor = start;
         let mut comments = 0usize;
+        let mut saw_trailer = false;
         while cursor < bytes.len() {
             if !self.tick() {
-                return;
+                break;
             }
             match bytes[cursor] {
-                BLOCK_TRAILER => return,
+                BLOCK_TRAILER => {
+                    saw_trailer = true;
+                    break;
+                }
                 BLOCK_IMAGE => {
                     let Some(next) = skip_image(bytes, cursor) else {
                         self.mark(ScanIncompleteReason::StructureUnresolved);
-                        return;
+                        break;
                     };
                     cursor = next;
                 }
                 BLOCK_EXTENSION => {
-                    if bytes.get(cursor + 1) == Some(&EXTENSION_COMMENT) {
-                        if comments >= MAX_COMMENTS {
-                            self.mark(ScanIncompleteReason::LimitReached);
-                            return;
-                        }
+                    let is_comment = bytes.get(cursor + 1) == Some(&EXTENSION_COMMENT);
+                    // 件数上限に達したコメントはレコードにせず、ブロックとしては
+                    // 読み飛ばして走査を続ける（後続の XMP 等を落とさない）。
+                    let emit_comment = !is_comment || comments < MAX_COMMENTS;
+                    if is_comment && !emit_comment {
+                        self.mark(ScanIncompleteReason::LimitReached);
+                    }
+                    let Some(next) = self.handle_extension(bytes, cursor, emit_comment) else {
+                        break;
+                    };
+                    if is_comment && emit_comment {
                         comments += 1;
                     }
-                    let Some(next) = self.handle_extension(bytes, cursor) else {
-                        return;
-                    };
                     cursor = next;
                 }
                 _ => {
                     // 未知のバイト。次のブロック導入子を探して再同期する。
                     let Some(found) = find_resync(bytes, cursor + 1) else {
                         self.mark(ScanIncompleteReason::StructureUnresolved);
-                        return;
+                        break;
                     };
                     self.unproven = true;
                     self.mark(ScanIncompleteReason::StructureUnresolved);
@@ -182,10 +189,22 @@ impl Walker {
                 }
             }
         }
+        if !saw_trailer {
+            // 終端子（0x3B）に到達せずに末尾へ達した。後ろにブロックが続いていた
+            // 可能性を排除できない。
+            self.mark(ScanIncompleteReason::StructureUnresolved);
+        }
     }
 
     /// 拡張ブロックを処理し、次のブロック位置を返す。
-    fn handle_extension(&mut self, bytes: &[u8], cursor: usize) -> Option<usize> {
+    ///
+    /// `emit_comment` が false のときはコメントのレコード化だけを行わない。
+    fn handle_extension(
+        &mut self,
+        bytes: &[u8],
+        cursor: usize,
+        emit_comment: bool,
+    ) -> Option<usize> {
         let Some(&label) = bytes.get(cursor + 1) else {
             self.mark(ScanIncompleteReason::StructureUnresolved);
             return None;
@@ -201,7 +220,9 @@ impl Walker {
                     self.mark(ScanIncompleteReason::LimitReached);
                     return Some(next);
                 }
-                self.push_comment(&data);
+                if emit_comment {
+                    self.push_comment(&data);
+                }
                 Some(next)
             }
             EXTENSION_APPLICATION => {
@@ -671,12 +692,68 @@ mod tests {
     }
 
     #[test]
-    fn comment_count_limit_truncates_the_walk() {
-        let blocks: Vec<Vec<u8>> = (0..4097).map(|index| comment(format!("c{index}").as_bytes())).collect();
+    fn comment_count_limit_skips_extra_comments_but_keeps_walking() {
+        let mut blocks: Vec<Vec<u8>> = (0..4097)
+            .map(|index| comment(format!("c{index}").as_bytes()))
+            .collect();
+        // 上限を超えた後ろにある XMP も読む。
+        blocks.push(xmp_block(&xmp_packet("after limit")));
         let file = gif(b"GIF89a", &blocks);
         let scan = scan(&file).expect("gif");
-        assert_eq!(scan.records.len(), 4096);
+        let comments = scan
+            .records
+            .iter()
+            .filter(|record| record.source == Source::GifComment)
+            .count();
+        assert_eq!(comments, 4096);
+        assert!(bodies(&scan).contains(&"after limit"));
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn a_missing_trailer_is_reported_incomplete() {
+        // 終端子 0x3B を置かずに終わる。
+        let mut file = header(b"GIF89a");
+        file.extend_from_slice(&comment(b"a comment"));
+        let scan = scan(&file).expect("gif");
+        assert_eq!(bodies(&scan), ["a comment"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn a_block_walk_that_reaches_the_step_limit_stops_as_incomplete() {
+        // 2 バイトの拡張（0x21 0x01 0x00）を歩数上限より多く並べる。
+        let blocks = 1_000_100usize;
+        let mut file = header(b"GIF89a");
+        file.reserve(blocks * 3);
+        for _ in 0..blocks {
+            file.extend_from_slice(&[0x21, 0x01, 0x00]);
+        }
+        file.push(0x3B);
+        let scan = scan(&file).expect("gif");
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn an_xmp_packet_over_the_packet_limit_yields_no_records() {
+        // 16 MB を超えるパケット。終端マーカーは窓の外にあるため未完で打ち切る。
+        let mut packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:d='http://purl.org/dc/elements/1.1/'><d:description>".to_vec();
+        packet.resize(crate::xmp::XMP_PACKET_LIMIT + 4096, b'x');
+        packet.extend_from_slice(b"</d:description></rdf:Description></rdf:RDF></x:xmpmeta>");
+        let mut block = vec![0x21, 0xFF, 11];
+        block.extend_from_slice(b"XMP DataXMP");
+        block.extend_from_slice(&packet);
+        block.extend_from_slice(&trailer());
+        let file = gif(b"GIF89a", &[block]);
+        let scan = scan(&file).expect("gif");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     // ---- 負例 ----

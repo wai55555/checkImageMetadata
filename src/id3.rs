@@ -409,17 +409,21 @@ fn frame_records(frame: &Frame, major: u8, tag_unsynchronised: bool) -> Vec<Reco
         4 => frame.format_flags & 0x08 != 0,
         _ => false,
     };
+    // 2.4 のフレーム単位非同期化は、追加フィールドを含むフレームデータ全体に
+    // かかっている。1 バイトの追加フィールドを 0xFF 0x00 の挿入前に読むとずれるため、
+    // 先に非同期化を戻してから追加フィールドを読み飛ばす。
+    let stored = if major == 4 && tag_unsynchronised {
+        remove_unsynchronisation(&frame.data)
+    } else {
+        frame.data.clone()
+    };
     // 追加フィールドの並びは版で異なる（§6.4.4）。grouping の 1 バイトは種類を
     // 問わず読み飛ばす。
     let mut data = match major {
-        3 => skip_v23_fields(&frame.data, frame.format_flags, &mut tokens),
-        4 => skip_v24_fields(&frame.data, frame.format_flags, &mut tokens),
-        _ => frame.data.clone(),
+        3 => skip_v23_fields(&stored, frame.format_flags, &mut tokens),
+        4 => skip_v24_fields(&stored, frame.format_flags, &mut tokens),
+        _ => stored,
     };
-    // 復号の順序は「非同期化の反転 → 解凍」。
-    if major == 4 && tag_unsynchronised {
-        data = remove_unsynchronisation(&data);
-    }
     if compressed {
         let limit = MAX_VALUE_BYTES;
         let Some(inflated) = inflate_frame(&data, limit) else {
@@ -681,6 +685,10 @@ fn utf16(bytes: &[u8], big_endian: bool) -> String {
     let mut output = String::with_capacity(units.len());
     for character in char::decode_utf16(units) {
         output.push(character.unwrap_or('\u{FFFD}'));
+    }
+    if bytes.len() % 2 == 1 {
+        // 末尾の余りバイトは捨てずに置換文字として残す（§6.4.0 の lossy 復号）。
+        output.push('\u{FFFD}');
     }
     output
 }
@@ -1110,6 +1118,33 @@ mod tests {
         let scan = scan_mp3(&file);
         assert!(scan.records.is_empty());
         assert!(scan.incomplete.is_some());
+    }
+
+    #[test]
+    fn v24_frame_unsynchronisation_is_reversed_before_skipping_extra_fields() {
+        // タグ全体非同期化＋grouping。グループ ID が 0xFF で、格納時は 0xFF 0x00 に
+        // なっている。戻してから追加フィールドを読み飛ばす必要がある。
+        let mut frame = b"TIT2".to_vec();
+        frame.extend_from_slice(&synchsafe(5));
+        frame.extend_from_slice(&[0, 0x40]); // grouping
+        frame.extend_from_slice(&[0xFF, 0x00, 0x00, b'h', b'i']);
+        let scan = scan(&tag(4, 0x80, &frame));
+        assert_eq!(bodies(&scan), ["hi"]);
+    }
+
+    #[test]
+    fn a_trailing_odd_byte_of_utf16_text_is_kept_as_a_replacement() {
+        // エンコーディング 1（UTF-16 BOM）で本文が奇数の壊れたフレーム。
+        let payload = vec![0x01u8, 0xFE, 0xFF, 0x00, b'a', 0x7F];
+        let scan = scan(&tag(3, 0, &frame_v23(b"TIT2", 0, &payload)));
+        assert_eq!(bodies(&scan), ["a\u{FFFD}"]);
+    }
+
+    #[test]
+    fn tenc_uses_a_registered_label() {
+        let scan = scan(&tag(3, 0, &frame_v23(b"TENC", 0, &text(3, b"a person"))));
+        assert_eq!(bodies(&scan), ["a person"]);
+        assert_eq!(scan.records[0].label, "Encoded By");
     }
 
     #[test]
