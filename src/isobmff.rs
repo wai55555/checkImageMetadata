@@ -1,0 +1,1571 @@
+//! ISOBMFF（MP4 / MOV / M4A）の atom ウォークとメタデータ抽出（仕様書 §6.4.1）。
+//!
+//! 主経路は atom ヘッダだけを辿り、`mdat` 本体には触れない。`meta` atom の3形式
+//! （mdta `keys`/`ilst`、`ilst` 直下の ©xxx、freeform）と、`meta` の外にある
+//! 旧式 `udta` の国際テキスト、XMP の2経路（`udta/XMP_` と XMP 用 uuid atom）を読む。
+//! トップレベルウォークが `moov` に到達する前に壊れた場合は `moov` シグネチャの
+//! 探索へフォールバックし、得たレコードに [`record::AV_FALLBACK_UNPROVEN`] を付ける。
+
+use std::borrow::Cow;
+
+use crate::av_keys;
+use crate::extract::{Format, ScanIncompleteReason};
+use crate::record::{self, DetailTokens, RecordView, Source};
+use crate::shift_jis;
+use crate::xmp;
+
+/// メタデータブロック1個の上限（`ilst` 全体）。§6.4.0。
+const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+/// ブロックあたりのタグ件数上限。§6.4.0。
+const MAX_TAGS_PER_BLOCK: usize = 4096;
+/// ファイルあたりのレコード総数上限。§6.4.0。
+const MAX_TOTAL_RECORDS: usize = 16384;
+/// 入れ子の深さ上限。§6.4.0。
+const MAX_DEPTH: usize = 16;
+/// ヘッダ辿りの歩数上限。§6.4.0。
+const MAX_ATOM_STEPS: usize = 1_000_000;
+/// フォールバックの候補試行上限。§6.4.0。
+const MAX_FALLBACK_CANDIDATES: usize = 16;
+
+/// ISO-BMFF 用 XMP uuid atom の usertype（Adobe XMP Specification Part 3）。
+/// ExifTool が MP4 の XMP として扱う uuid（QuickTime.pm の `uuid` 条件）と同じ値で、
+/// フィクスチャでもこの値を固定して使う（仕様書 §10 R-1）。
+pub const XMP_UUID: [u8; 16] = [
+    0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC,
+];
+
+const CONTAINER_TYPES: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts"];
+
+/// ISOBMFF の走査結果。
+pub struct IsobmffScan {
+    pub format: Format,
+    pub records: Vec<RecordView<'static>>,
+    /// 未完の理由（完了なら None）。§6.4.6。
+    pub incomplete: Option<ScanIncompleteReason>,
+}
+
+/// マジックバイトから ISOBMFF かどうかと `format` の報告値を決める。
+///
+/// `ftyp` の major brand で `M4A` / `M4B` / `M4P` 系を `M4a`、`qt  ` を `Mov`、
+/// それ以外を `Mp4` とする（区別し過ぎず、同一ウォークで処理する）。
+pub fn detect(bytes: &[u8]) -> Option<Format> {
+    if bytes.len() < 8 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let size = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
+    if size != 0 && size != 1 && size < 8 {
+        return None;
+    }
+    let brand_offset: usize = if size == 1 { 16 } else { 8 };
+    let brand = bytes.get(brand_offset..brand_offset.checked_add(4)?)?;
+    Some(match brand {
+        b"M4A " | b"M4B " | b"M4P " => Format::M4a,
+        b"qt  " => Format::Mov,
+        _ => Format::Mp4,
+    })
+}
+
+/// ISOBMFF を走査する。ISOBMFF でなければ None。
+pub fn scan(bytes: &[u8]) -> Option<IsobmffScan> {
+    let format = detect(bytes)?;
+    let mut walker = Walker::new(bytes);
+    let mut cursor = 0usize;
+    let mut saw_moov = false;
+    let mut top_broken = false;
+    while cursor < bytes.len() {
+        if walker.steps >= MAX_ATOM_STEPS {
+            walker.mark(ScanIncompleteReason::LimitReached);
+            top_broken = true;
+            break;
+        }
+        walker.steps += 1;
+        let Some(atom) = read_atom(bytes, cursor, bytes.len(), true) else {
+            top_broken = true;
+            break;
+        };
+        match &atom.kind {
+            b"moov" => {
+                saw_moov = true;
+                walker.walk(atom.start + atom.header_len, atom.end, 0);
+            }
+            b"meta" => walker.handle_meta(&atom, 0),
+            b"udta" => walker.handle_udta(&atom),
+            b"uuid" => walker.handle_uuid(&atom),
+            _ => {}
+        }
+        if atom.end <= cursor {
+            top_broken = true;
+            break;
+        }
+        cursor = atom.end;
+    }
+    if !saw_moov && top_broken {
+        walker.search_moov_fallback();
+    }
+    Some(IsobmffScan {
+        format,
+        records: walker.records,
+        incomplete: walker.incomplete,
+    })
+}
+
+/// 1つの atom。`payload` はヘッダを除いた本体。
+struct Atom<'a> {
+    kind: [u8; 4],
+    start: usize,
+    header_len: usize,
+    end: usize,
+    payload: &'a [u8],
+    /// 入れ子でサイズ 0（仕様外の復旧扱い）だったか。
+    size_zero: bool,
+}
+
+impl Atom<'_> {
+    fn len(&self) -> usize {
+        self.end - self.start
+    }
+}
+
+/// atom ヘッダを読む。`parent_end` は親の終端（トップレベルならファイル長）。
+///
+/// サイズ 0 はトップレベルでのみ「ファイル末尾まで」、入れ子では親の終端までとみなす
+/// 復旧扱い。1 は 64-bit largesize。checked arithmetic で親範囲を超える子は打ち切る。
+fn read_atom(bytes: &[u8], offset: usize, parent_end: usize, top_level: bool) -> Option<Atom<'_>> {
+    let header_end = offset.checked_add(8)?;
+    if header_end > parent_end {
+        return None;
+    }
+    let size = u32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+    let kind: [u8; 4] = bytes.get(offset + 4..offset + 8)?.try_into().ok()?;
+    let (header_len, end, size_zero) = match size {
+        0 => {
+            // 入れ子での 0 は仕様外。親の終端までとして復旧する。
+            (8usize, parent_end, !top_level)
+        }
+        1 => {
+            let large_end = offset.checked_add(16)?;
+            if large_end > parent_end {
+                return None;
+            }
+            let large = u64::from_be_bytes(bytes.get(offset + 8..large_end)?.try_into().ok()?);
+            let end = offset.checked_add(usize::try_from(large).ok()?)?;
+            (16usize, end, false)
+        }
+        other => {
+            let length = other as usize;
+            if length < 8 {
+                return None;
+            }
+            (8usize, offset.checked_add(length)?, false)
+        }
+    };
+    if end > parent_end || end < offset.checked_add(header_len)? {
+        return None;
+    }
+    let payload = bytes.get(offset + header_len..end)?;
+    Some(Atom {
+        kind,
+        start: offset,
+        header_len,
+        end,
+        payload,
+        size_zero,
+    })
+}
+
+struct Walker<'a> {
+    bytes: &'a [u8],
+    records: Vec<RecordView<'static>>,
+    incomplete: Option<ScanIncompleteReason>,
+    steps: usize,
+    /// 復旧・フォールバック経路を通ったか（以後のレコードに印を付ける）。
+    unproven: bool,
+    /// mdta `keys` の名前（1始まりの項番で引く）。
+    keys: Vec<String>,
+}
+
+impl<'a> Walker<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            records: Vec::new(),
+            incomplete: None,
+            steps: 0,
+            unproven: false,
+            keys: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, reason: ScanIncompleteReason) {
+        if self.incomplete.is_none() {
+            self.incomplete = Some(reason);
+        }
+    }
+
+    fn push_record(&mut self, mut record: RecordView<'static>) {
+        if self.records.len() >= MAX_TOTAL_RECORDS {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
+        if self.unproven {
+            record.detail = Some(match record.detail {
+                Some(detail) => Cow::Owned(format!("{};{}", record::AV_FALLBACK_UNPROVEN, detail)),
+                None => Cow::Borrowed(record::AV_FALLBACK_UNPROVEN),
+            });
+        }
+        self.records.push(record);
+    }
+
+    /// 子 atom を読み、入れ子サイズ0（仕様外の復旧扱い）なら印と未完を立てる。
+    fn read_child(&mut self, offset: usize, parent_end: usize) -> Option<Atom<'a>> {
+        let atom = read_atom(self.bytes, offset, parent_end, false)?;
+        if atom.size_zero {
+            // 以降のレコードは素性が弱い印を付ける。
+            self.unproven = true;
+            self.mark(ScanIncompleteReason::StructureUnresolved);
+        }
+        Some(atom)
+    }
+
+    /// コンテナとして潜る atom を歩く。
+    fn walk(&mut self, start: usize, end: usize, depth: usize) {
+        if depth > MAX_DEPTH {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
+        let mut cursor = start;
+        while cursor < end {
+            if self.steps >= MAX_ATOM_STEPS {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.steps += 1;
+            let Some(atom) = self.read_child(cursor, end) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            if CONTAINER_TYPES.contains(&&atom.kind) {
+                self.walk(atom.start + atom.header_len, atom.end, depth + 1);
+            } else {
+                match &atom.kind {
+                    b"udta" => self.handle_udta(&atom),
+                    b"meta" => self.handle_meta(&atom, depth + 1),
+                    b"uuid" => self.handle_uuid(&atom),
+                    _ => {}
+                }
+            }
+            if atom.end <= cursor {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+            cursor = atom.end;
+        }
+    }
+
+    /// `udta` 直下。旧式 ©xxx テキスト、`meta`、`XMP_`、XMP uuid を読む。
+    fn handle_udta(&mut self, atom: &Atom<'a>) {
+        let mut cursor = atom.start + atom.header_len;
+        while cursor < atom.end {
+            if self.steps >= MAX_ATOM_STEPS {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.steps += 1;
+            let Some(child) = self.read_child(cursor, atom.end) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            match &child.kind {
+                b"meta" => self.handle_meta(&child, 0),
+                b"XMP_" => self.handle_xmp(child.payload),
+                b"uuid" => self.handle_uuid(&child),
+                _ if child.kind[0] == 0xA9 => self.handle_legacy_text(&child),
+                _ => {}
+            }
+            if child.end <= cursor {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+            cursor = child.end;
+        }
+    }
+
+    /// `meta` atom の中身。ISO 形式（version/flags あり）と QuickTime 形式
+    /// （version/flags なし）を `hdlr` の位置で判別する。
+    fn handle_meta(&mut self, atom: &Atom<'a>, depth: usize) {
+        if atom.len() > MAX_BLOCK_BYTES {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
+        if depth > MAX_DEPTH {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
+        let payload_start = atom.start + atom.header_len;
+        let children_start = if is_hdlr(self.bytes, payload_start, atom.end) {
+            // QuickTime 形式。version/flags が無い。
+            payload_start
+        } else if is_hdlr(self.bytes, payload_start + 4, atom.end) {
+            // ISO 形式。先頭4バイトの version/flags を飛ばす。
+            payload_start + 4
+        } else {
+            self.mark(ScanIncompleteReason::StructureUnresolved);
+            return;
+        };
+
+        // `keys` を先に読み、`ilst` の項番からキー名を引けるようにする。
+        let mut cursor = children_start;
+        while cursor < atom.end {
+            if self.steps >= MAX_ATOM_STEPS {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.steps += 1;
+            let Some(child) = self.read_child(cursor, atom.end) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            if &child.kind == b"keys" {
+                self.parse_keys(&child);
+            }
+            if child.end <= cursor {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+            cursor = child.end;
+        }
+
+        let mut cursor = children_start;
+        while cursor < atom.end {
+            if self.steps >= MAX_ATOM_STEPS {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.steps += 1;
+            let Some(child) = self.read_child(cursor, atom.end) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            if &child.kind == b"ilst" {
+                self.handle_ilst(&child);
+            }
+            if child.end <= cursor {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+            cursor = child.end;
+        }
+    }
+
+    /// mdta の `keys` atom。version/flags 4バイト＋エントリ数 u32、各エントリは
+    /// 「サイズ＋名前空間4バイト＋名前」。
+    fn parse_keys(&mut self, atom: &Atom<'a>) {
+        let payload = atom.payload;
+        let Some(count_bytes) = payload.get(4..8) else {
+            self.mark(ScanIncompleteReason::StructureUnresolved);
+            return;
+        };
+        let count = u32::from_be_bytes(count_bytes.try_into().expect("4 bytes were checked"));
+        let mut cursor = 8usize;
+        for _ in 0..count {
+            if self.steps >= MAX_ATOM_STEPS || self.keys.len() >= MAX_TAGS_PER_BLOCK {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.steps += 1;
+            let Some(size_bytes) = payload.get(cursor..cursor.saturating_add(4)) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            let size = u32::from_be_bytes(size_bytes.try_into().expect("4 bytes were checked")) as usize;
+            if size < 8 {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+            let Some(entry) = payload.get(cursor..cursor.saturating_add(size)) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            // 先頭4バイトはサイズ、続く4バイトは名前空間（mdta 等）、残りが名前。
+            let name = String::from_utf8_lossy(&entry[8..]).into_owned();
+            self.keys.push(name);
+            cursor += size;
+        }
+    }
+
+    /// `ilst` atom。項（アイテム）ごとに `data` atom を読む。
+    fn handle_ilst(&mut self, atom: &Atom<'a>) {
+        if atom.len() > MAX_BLOCK_BYTES {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
+        let mut cursor = atom.start + atom.header_len;
+        let mut items = 0usize;
+        while cursor < atom.end {
+            if self.steps >= MAX_ATOM_STEPS {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            if items >= MAX_TAGS_PER_BLOCK {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.steps += 1;
+            items += 1;
+            let Some(item) = self.read_child(cursor, atom.end) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            self.handle_ilst_item(&item);
+            if item.end <= cursor {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+            cursor = item.end;
+        }
+    }
+
+    /// `ilst` の1項。mdta 項番、©xxx、freeform、その他の4文字キーを受ける。
+    fn handle_ilst_item(&mut self, item: &Atom<'a>) {
+        let mut datas: Vec<DataValue> = Vec::new();
+        let mut mean: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut cursor = item.start + item.header_len;
+        while cursor < item.end {
+            if self.steps >= MAX_ATOM_STEPS {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.steps += 1;
+            let Some(child) = self.read_child(cursor, item.end) else {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            };
+            match &child.kind {
+                b"data" => {
+                    if let Some(value) = parse_data(child.payload) {
+                        datas.push(value);
+                    } else {
+                        self.mark(ScanIncompleteReason::StructureUnresolved);
+                    }
+                }
+                b"mean" => mean = decode_fullbox_text(child.payload),
+                b"name" => name = decode_fullbox_text(child.payload),
+                _ => {}
+            }
+            if child.end <= cursor {
+                self.mark(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+            cursor = child.end;
+        }
+
+        if &item.kind == b"----" {
+            self.emit_freeform(mean.as_deref(), name.as_deref(), &datas);
+            return;
+        }
+
+        let key_name = self.resolve_item_key(&item.kind);
+        let Some(key_name) = key_name else {
+            return;
+        };
+        for data in &datas {
+            self.emit_value(&key_name, data, None);
+        }
+    }
+
+    /// `ilst` の項の種類からキー名を決める。mdta の項番は `keys` の名前で引く。
+    fn resolve_item_key(&self, kind: &[u8; 4]) -> Option<String> {
+        if !self.keys.is_empty() {
+            // mdta の項番は 4 バイトのビッグエンディアン整数（1始まり）。
+            let index = u32::from_be_bytes(*kind) as usize;
+            if index >= 1 {
+                if let Some(name) = self.keys.get(index - 1) {
+                    return Some(name.clone());
+                }
+            }
+        }
+        if kind[0] == 0xA9 || kind.iter().all(|byte| byte.is_ascii_graphic()) {
+            return Some(kind_to_key(kind));
+        }
+        None
+    }
+
+    /// freeform 項（`----`）。`mean`（名前空間）／`name`（キー名）／`data`。
+    fn emit_freeform(&mut self, mean: Option<&str>, name: Option<&str>, datas: &[DataValue]) {
+        let key_name = match (name, mean) {
+            (Some(name), _) if !name.is_empty() => name.to_owned(),
+            (_, Some(mean)) if !mean.is_empty() => mean.to_owned(),
+            _ => return,
+        };
+        for data in datas {
+            self.emit_value(&key_name, data, mean);
+        }
+    }
+
+    /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
+    /// 呼び出し側が項ごとに複数レコードを作る（§6.4.1）。
+    fn emit_value(&mut self, key_name: &str, data: &DataValue, freetext_mean: Option<&str>) {
+        let normalized = av_keys::normalize_mdta_name(key_name);
+        let (label, keyword) = av_keys::label_and_keyword(normalized);
+        let mut tokens = DetailTokens::new();
+        if freetext_mean.is_some() {
+            tokens.push_token("origin=freeform");
+        }
+        if let Some(mean) = freetext_mean {
+            if !mean.is_empty() {
+                tokens.push_value("namespace", mean);
+            }
+        }
+        if data.country != 0 || data.language != 0 {
+            tokens.push_number("country", u64::from(data.country));
+            tokens.push_number("language", u64::from(data.language));
+        }
+        let body = match decode_value(data.data_type, &data.value) {
+            Some(text) => text,
+            None => {
+                // バイナリ値は本文を載せず、存在＋バイト長を detail に入れる。
+                tokens.push_number("data-type", u64::from(data.data_type));
+                tokens.push_number("bytes", data.value.len() as u64);
+                String::new()
+            }
+        };
+        self.push_record(RecordView {
+            source: Source::Mp4Meta,
+            label: Cow::Owned(label.to_owned()),
+            body: Cow::Owned(body),
+            keyword: Some(Cow::Owned(keyword.to_owned())),
+            detail: tokens.finish(),
+        });
+    }
+
+    /// `meta` の外、`udta` 直下の旧式 ©xxx テキスト（QTFF User Data Text）。
+    fn handle_legacy_text(&mut self, atom: &Atom<'a>) {
+        let key = kind_to_key(&atom.kind);
+        let payload = atom.payload;
+        if payload.is_empty() {
+            return;
+        }
+        // 仕様どおりサイズが4バイトヘッダを含む形を先に試し、実在の書き手の多数派で
+        // ある「サイズ＝テキスト長」の形へフォールバックする（両者は排他に解析できる）。
+        let entries = parse_user_data_entries(payload, true)
+            .or_else(|| parse_user_data_entries(payload, false));
+        if let Some(entries) = entries {
+            for (language, text) in entries {
+                self.emit_legacy_entry(&key, language, text);
+            }
+            return;
+        }
+        // 構造として解析できない場合のみヒューリスティクス復号へ落とす。
+        let mut tokens = DetailTokens::new();
+        tokens.push_token("decoding=heuristic");
+        let body = heuristic_decode(payload);
+        self.push_legacy_record(&key, body, tokens);
+    }
+
+    /// 旧式テキストの1エントリ。言語コードで復号方式を決める。
+    fn emit_legacy_entry(&mut self, key: &str, language: u16, text: &[u8]) {
+        let mut tokens = DetailTokens::new();
+        let body = decode_user_data_text(language, text, &mut tokens);
+        self.push_legacy_record(key, body, tokens);
+    }
+
+    fn push_legacy_record(&mut self, key: &str, body: String, tokens: DetailTokens) {
+        let normalized = av_keys::normalize_mdta_name(key);
+        let (label, keyword) = av_keys::label_and_keyword(normalized);
+        self.push_record(RecordView {
+            source: Source::Mp4Legacy,
+            label: Cow::Owned(label.to_owned()),
+            body: Cow::Owned(body),
+            keyword: Some(Cow::Owned(keyword.to_owned())),
+            detail: tokens.finish(),
+        });
+    }
+
+    /// XMP の uuid atom。usertype が XMP 用のときだけ既存 `xmp.rs` へ渡す。
+    fn handle_uuid(&mut self, atom: &Atom<'a>) {
+        if let Some(usertype) = atom.payload.get(..16) {
+            if usertype == XMP_UUID {
+                self.handle_xmp(&atom.payload[16..]);
+            }
+        }
+    }
+
+    fn handle_xmp(&mut self, packet: &[u8]) {
+        for record in xmp::parse(packet, Source::Mp4Xmp) {
+            self.push_record(own_record(&record));
+        }
+    }
+
+    /// トップレベルウォークが moov に到達する前に壊れた場合のフォールバック。
+    /// `moov` シグネチャの出現位置を候補（最大16件）とし、宣言サイズと直下の子
+    /// atom の整合が取れた最初の候補を採用する。得たレコードには unproven 印が付く。
+    fn search_moov_fallback(&mut self) {
+        let mut search_from = 0usize;
+        let mut tried = 0usize;
+        while tried < MAX_FALLBACK_CANDIDATES {
+            let Some(relative) = find_bytes(&self.bytes[search_from..], b"moov") else {
+                break;
+            };
+            let found = search_from + relative;
+            search_from = found + 4;
+            tried += 1;
+            if found < 4 {
+                continue;
+            }
+            let start = found - 4;
+            let Some(atom) = read_atom(self.bytes, start, self.bytes.len(), true) else {
+                continue;
+            };
+            if &atom.kind != b"moov" {
+                continue;
+            }
+            if !children_are_consistent(self.bytes, atom.start + atom.header_len, atom.end) {
+                continue;
+            }
+            self.unproven = true;
+            self.mark(ScanIncompleteReason::StructureUnresolved);
+            self.walk(atom.start + atom.header_len, atom.end, 0);
+            return;
+        }
+        self.mark(ScanIncompleteReason::FallbackNotFound);
+    }
+}
+
+/// `data` atom の値（ロケールと type indicator を含む）。
+struct DataValue {
+    data_type: u32,
+    country: u16,
+    language: u16,
+    value: Vec<u8>,
+}
+
+/// `data` atom の内部レイアウトを読む。
+/// 「type indicator 4バイト（type set 1バイト＋type 3バイト）＋country 2バイト＋
+/// language 2バイト」の後に値が始まる。
+fn parse_data(payload: &[u8]) -> Option<DataValue> {
+    let header = payload.get(..8)?;
+    let data_type = u32::from_be_bytes(header[0..4].try_into().ok()?);
+    let country = u16::from_be_bytes(header[4..6].try_into().ok()?);
+    let language = u16::from_be_bytes(header[6..8].try_into().ok()?);
+    Some(DataValue {
+        data_type,
+        country,
+        language,
+        value: payload[8..].to_vec(),
+    })
+}
+
+/// `data` の値を復号する。本文として扱えない型（画像等）は None。
+///
+/// type indicator は 1（UTF-8）、2（UTF-16BE）、3（Shift-JIS）を本文として復号し、
+/// 0 は UTF-8 として試す。それ以外は存在のみ。
+fn decode_value(data_type: u32, value: &[u8]) -> Option<String> {
+    match data_type {
+        0 | 1 => Some(String::from_utf8_lossy(value).into_owned()),
+        2 => Some(decode_utf16be(value)),
+        3 => Some(shift_jis::decode(value)),
+        _ => None,
+    }
+}
+
+fn decode_utf16be(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    let mut output = String::with_capacity(units.len());
+    for character in char::decode_utf16(units) {
+        output.push(character.unwrap_or('\u{FFFD}'));
+    }
+    if bytes.len() % 2 == 1 {
+        output.push('\u{FFFD}');
+    }
+    output
+}
+
+fn decode_utf16le(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let mut output = String::with_capacity(units.len());
+    for character in char::decode_utf16(units) {
+        output.push(character.unwrap_or('\u{FFFD}'));
+    }
+    if bytes.len() % 2 == 1 {
+        output.push('\u{FFFD}');
+    }
+    output
+}
+
+/// `mean` / `name` の FullBox テキスト（先頭4バイトの version/flags を飛ばす）。
+fn decode_fullbox_text(payload: &[u8]) -> Option<String> {
+    if payload.len() < 4 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&payload[4..]).into_owned())
+}
+
+/// 旧式テキスト（QTFF User Data Text）のエントリ列を読む。
+///
+/// `include_header` が true なら 16ビットサイズが4バイトヘッダを含む（仕様どおり）、
+/// false ならサイズはテキスト長のみ（Apple や ffmpeg など実在の書き手の多数派）。
+/// 末尾まで過不足なく解析できた場合だけ Some を返す。
+fn parse_user_data_entries(
+    payload: &[u8],
+    include_header: bool,
+) -> Option<Vec<(u16, &[u8])>> {
+    let mut entries = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < payload.len() {
+        let header = payload.get(cursor..cursor.checked_add(4)?)?;
+        let size = usize::from(u16::from_be_bytes([header[0], header[1]]));
+        let language = u16::from_be_bytes([header[2], header[3]]);
+        let text_len = if include_header {
+            if size < 4 {
+                return None;
+            }
+            size - 4
+        } else {
+            size
+        };
+        let text = payload.get(cursor + 4..(cursor + 4).checked_add(text_len)?)?;
+        // 空エントリ（2件目以降のヌルパディング等）は値として扱わない。
+        if !text.is_empty() {
+            entries.push((language, text));
+        }
+        cursor += 4 + text_len;
+    }
+    Some(entries)
+}
+
+/// 旧式テキストの復号。言語コードで方式を決める。
+///
+/// Mac 言語コードの範囲（0x400 未満）と、未指定 Macintosh 言語の特殊値 0x7FFF は
+/// Latin-1 による近似（`decoding=mac-approx`）、ISO 言語コードの範囲（0x400 以上）は
+/// UTF-8（BOM があれば UTF-16）とする。
+fn decode_user_data_text(language: u16, text: &[u8], tokens: &mut DetailTokens) -> String {
+    if language < 0x400 || language == 0x7FFF {
+        tokens.push_token("decoding=mac-approx");
+        return latin1(text);
+    }
+    if let Some(rest) = text.strip_prefix(&[0xFE, 0xFF]) {
+        tokens.push_token("decoding=utf-16be");
+        return decode_utf16be(rest);
+    }
+    if let Some(rest) = text.strip_prefix(&[0xFF, 0xFE]) {
+        tokens.push_token("decoding=utf-16le");
+        return decode_utf16le(rest);
+    }
+    String::from_utf8_lossy(text).into_owned()
+}
+
+/// 構造解析に失敗した旧式テキストのヒューリスティクス復号。
+/// UTF-16BE の特徴判定 → UTF-8 → Latin-1 の順に試す。
+fn heuristic_decode(payload: &[u8]) -> String {
+    if let Some(rest) = payload.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16be(rest);
+    }
+    if payload.len() >= 2 && payload.len() % 2 == 0 {
+        let pairs = payload.len() / 2;
+        let zero_high_bytes = payload
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter(|byte| **byte == 0)
+            .count();
+        if zero_high_bytes * 2 > pairs {
+            return decode_utf16be(payload);
+        }
+    }
+    match std::str::from_utf8(payload) {
+        Ok(text) => text.to_owned(),
+        Err(_) => latin1(payload),
+    }
+}
+
+/// Latin-1（ISO-8859-1）として近似する。MacRoman の厳密変換はしない。
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| char::from(*byte)).collect()
+}
+
+/// atom の種類（4バイト）をキー名にする。©xxx の 0xA9 は U+00A9 として扱う。
+fn kind_to_key(kind: &[u8; 4]) -> String {
+    if kind[0] == 0xA9 {
+        let mut key = String::from('\u{a9}');
+        key.push_str(&String::from_utf8_lossy(&kind[1..]));
+        key
+    } else {
+        String::from_utf8_lossy(kind).into_owned()
+    }
+}
+
+fn is_hdlr(bytes: &[u8], offset: usize, end: usize) -> bool {
+    read_atom(bytes, offset, end, false)
+        .map(|atom| &atom.kind == b"hdlr")
+        .unwrap_or(false)
+}
+
+/// `moov` 候補の直下の子 atom がサイズ整合で並んでいるかを見る。
+fn children_are_consistent(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut cursor = start;
+    let mut count = 0usize;
+    while cursor < end {
+        let Some(atom) = read_atom(bytes, cursor, end, false) else {
+            return false;
+        };
+        if atom.end <= cursor {
+            return false;
+        }
+        if atom.size_zero {
+            // 復旧扱いの子が混じる候補は、整合が取れているとは言わない。
+            return false;
+        }
+        count += 1;
+        cursor = atom.end;
+    }
+    count > 0 && cursor == end
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    memchr::memmem::find(haystack, needle)
+}
+
+/// XMP のレコード（mmap からの借用を含み得る）を所有化する。
+fn own_record(record: &RecordView<'_>) -> RecordView<'static> {
+    RecordView {
+        source: record.source,
+        label: Cow::Owned(record.label.to_string()),
+        body: Cow::Owned(record.body.to_string()),
+        keyword: record.keyword.as_ref().map(|value| Cow::Owned(value.to_string())),
+        detail: record.detail.as_ref().map(|value| Cow::Owned(value.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect, scan, IsobmffScan, XMP_UUID};
+    use crate::extract::{Format, ScanIncompleteReason};
+    use crate::record::{Source, AV_FALLBACK_UNPROVEN};
+
+    // ---- 合成フィクスチャ ----
+
+    fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// 64-bit largesize の atom。
+    fn atom64(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 16);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&((payload.len() + 16) as u64).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// 入れ子でサイズ 0 の atom（復旧扱い）。
+    fn atom_size_zero(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ftyp(major_brand: &[u8; 4]) -> Vec<u8> {
+        let mut payload = major_brand.to_vec();
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(major_brand);
+        atom(b"ftyp", &payload)
+    }
+
+    fn hdlr() -> Vec<u8> {
+        // ISO の hdlr は FullBox。QuickTime 形式でも先頭 4 バイトが 0 でなければ
+        // 判別に影響しないため、同じバイト列を両方に使う。
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(b"mdir");
+        payload.extend_from_slice(b"appl");
+        payload.extend_from_slice(&[0u8; 9]);
+        payload.extend_from_slice(b"\0");
+        atom(b"hdlr", &payload)
+    }
+
+    fn quicktime_hdlr() -> Vec<u8> {
+        let mut payload = b"mdta".to_vec();
+        payload.extend_from_slice(b"appl");
+        payload.extend_from_slice(&[0u8; 9]);
+        payload.extend_from_slice(b"\0");
+        atom(b"hdlr", &payload)
+    }
+
+    fn keys_atom(names: &[&str]) -> Vec<u8> {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(&(names.len() as u32).to_be_bytes());
+        for name in names {
+            let mut entry = vec![0u8; 4];
+            entry.extend_from_slice(b"mdta");
+            entry.extend_from_slice(name.as_bytes());
+            let size = entry.len() as u32;
+            entry[0..4].copy_from_slice(&size.to_be_bytes());
+            payload.extend_from_slice(&entry);
+        }
+        atom(b"keys", &payload)
+    }
+
+    fn data_atom(data_type: u32, value: &[u8]) -> Vec<u8> {
+        data_atom_with_locale(data_type, 0, 0, value)
+    }
+
+    fn data_atom_with_locale(data_type: u32, country: u16, language: u16, value: &[u8]) -> Vec<u8> {
+        let mut payload = data_type.to_be_bytes().to_vec();
+        payload.extend_from_slice(&country.to_be_bytes());
+        payload.extend_from_slice(&language.to_be_bytes());
+        payload.extend_from_slice(value);
+        atom(b"data", &payload)
+    }
+
+    fn mdta_item(index: u32, datas: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for data in datas {
+            payload.extend_from_slice(&data);
+        }
+        atom(&index.to_be_bytes(), &payload)
+    }
+
+    fn named_item(name: &[u8; 4], datas: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for data in datas {
+            payload.extend_from_slice(&data);
+        }
+        atom(name, &payload)
+    }
+
+    fn freeform_item(mean: &str, name: &str, datas: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut mean_payload = vec![0u8; 4];
+        mean_payload.extend_from_slice(mean.as_bytes());
+        let mut name_payload = vec![0u8; 4];
+        name_payload.extend_from_slice(name.as_bytes());
+        let mut payload = atom(b"mean", &mean_payload);
+        payload.extend_from_slice(&atom(b"name", &name_payload));
+        for data in datas {
+            payload.extend_from_slice(&data);
+        }
+        atom(b"----", &payload)
+    }
+
+    fn ilst(items: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for item in items {
+            payload.extend_from_slice(&item);
+        }
+        atom(b"ilst", &payload)
+    }
+
+    fn iso_meta(children: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(&hdlr());
+        for child in children {
+            payload.extend_from_slice(&child);
+        }
+        atom(b"meta", &payload)
+    }
+
+    fn quicktime_meta(children: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut payload = quicktime_hdlr();
+        for child in children {
+            payload.extend_from_slice(&child);
+        }
+        atom(b"meta", &payload)
+    }
+
+    fn mp4(brand: &[u8; 4], atoms: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut out = ftyp(brand);
+        for atom in atoms {
+            out.extend_from_slice(&atom);
+        }
+        out
+    }
+
+    fn mdta_file(keys: &[&str], items: Vec<Vec<u8>>) -> Vec<u8> {
+        mp4(
+            b"isom",
+            vec![atom(
+                b"moov",
+                &[
+                    atom(b"udta", &iso_meta(vec![keys_atom(keys), ilst(items)])),
+                    atom(b"mdat", b"0123456789abcdef"),
+                ]
+                .concat(),
+            )],
+        )
+    }
+
+    fn bodies(scan: &IsobmffScan) -> Vec<&str> {
+        scan.records.iter().map(|record| record.body.as_ref()).collect()
+    }
+
+    fn keywords(scan: &IsobmffScan) -> Vec<Option<&str>> {
+        scan.records
+            .iter()
+            .map(|record| record.keyword.as_deref())
+            .collect()
+    }
+
+    fn details(scan: &IsobmffScan) -> Vec<Option<&str>> {
+        scan.records
+            .iter()
+            .map(|record| record.detail.as_deref())
+            .collect()
+    }
+
+
+    // ---- 形式判定 ----
+
+    #[test]
+    fn detect_reports_mp4_mov_and_m4a_from_the_major_brand() {
+        assert_eq!(detect(&mp4(b"isom", vec![])), Some(Format::Mp4));
+        assert_eq!(detect(&mp4(b"qt  ", vec![])), Some(Format::Mov));
+        assert_eq!(detect(&mp4(b"M4A ", vec![])), Some(Format::M4a));
+        assert_eq!(detect(&mp4(b"M4B ", vec![])), Some(Format::M4a));
+        assert_eq!(detect(b"\x89PNG\r\n\x1a\n\0\0\0\0"), None);
+        assert_eq!(detect(b""), None);
+        assert_eq!(detect(&ftyp_with_64bit_size()), Some(Format::Mp4));
+    }
+
+    fn ftyp_with_64bit_size() -> Vec<u8> {
+        let mut payload = b"isom".to_vec();
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(b"isom");
+        atom64(b"ftyp", &payload)
+    }
+
+    // ---- mdta keys/ilst ----
+
+    #[test]
+    fn reads_mdta_keys_and_ilst_with_utf8_data() {
+        let file = mdta_file(
+            &["prompt", "workflow", "invokeai_metadata"],
+            vec![
+                mdta_item(1, vec![data_atom(1, b"a cat")]),
+                mdta_item(2, vec![data_atom(1, br#"{"nodes":[]}"#)]),
+                mdta_item(3, vec![data_atom(1, br#"{"steps":30}"#)]),
+            ],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.format, Format::Mp4);
+        assert_eq!(bodies(&scan), ["a cat", r#"{"nodes":[]}"#, r#"{"steps":30}"#]);
+        assert_eq!(
+            keywords(&scan),
+            [Some("prompt"), Some("workflow"), Some("invokeai_metadata")]
+        );
+        assert_eq!(
+            scan.records.iter().map(|record| record.label.as_ref()).collect::<Vec<_>>(),
+            ["prompt", "workflow", "InvokeAI"]
+        );
+        assert!(scan.records.iter().all(|record| record.source == Source::Mp4Meta));
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn reads_fully_qualified_mdta_keys_by_their_leaf() {
+        let file = mdta_file(
+            &["com.apple.quicktime.prompt", "com.apple.quicktime.model"],
+            vec![
+                mdta_item(1, vec![data_atom(1, b"qualified prompt")]),
+                mdta_item(2, vec![data_atom(1, b"some-model")]),
+            ],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["qualified prompt", "some-model"]);
+        assert_eq!(
+            keywords(&scan),
+            [
+                Some("com.apple.quicktime.prompt"),
+                Some("com.apple.quicktime.model")
+            ]
+        );
+        assert_eq!(scan.records[0].label, "prompt");
+        assert_eq!(scan.records[1].label, "Model");
+    }
+
+    #[test]
+    fn unregistered_keys_are_still_returned_with_a_generic_label() {
+        let file = mdta_file(
+            &["com.example.custom_key"],
+            vec![mdta_item(1, vec![data_atom(1, b"kept anyway")])],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["kept anyway"]);
+        assert_eq!(scan.records[0].label, "custom_key");
+        assert_eq!(scan.records[0].keyword.as_deref(), Some("com.example.custom_key"));
+    }
+
+    // ---- data atom の分岐 ----
+
+    #[test]
+    fn decodes_utf16be_and_shift_jis_data_types() {
+        let utf16be: Vec<u8> = "日本語".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        // "日本" の Shift-JIS（0x93FA 0x967B）。
+        let shift_jis = vec![0x93, 0xFA, 0x96, 0x7B];
+        let file = mdta_file(
+            &["title", "comment"],
+            vec![
+                mdta_item(1, vec![data_atom(2, &utf16be)]),
+                mdta_item(2, vec![data_atom(3, &shift_jis)]),
+            ],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["日本語", "日本"]);
+    }
+
+    #[test]
+    fn keeps_every_data_atom_of_one_item_with_its_locale() {
+        let utf16be: Vec<u8> = "second".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let file = mdta_file(
+            &["title"],
+            vec![mdta_item(
+                1,
+                vec![
+                    data_atom_with_locale(1, 0, 0x15C7, b"first"),
+                    data_atom_with_locale(2, 1, 0x0409, &utf16be),
+                ],
+            )],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["first", "second"]);
+        assert_eq!(details(&scan)[0], Some("country=0;language=5575"));
+        assert_eq!(details(&scan)[1], Some("country=1;language=1033"));
+    }
+
+    #[test]
+    fn binary_data_is_reported_as_presence_with_byte_length() {
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let file = mdta_file(
+            &["covr"],
+            vec![mdta_item(1, vec![data_atom(13, &jpeg_bytes)])],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), [""]);
+        assert_eq!(details(&scan)[0], Some("data-type=13;bytes=6"));
+    }
+
+    #[test]
+    fn reads_freeform_items_with_namespace() {
+        let file = mdta_file(
+            &[],
+            vec![
+                freeform_item("com.apple.quicktime", "prompt", vec![data_atom(1, b"free prompt")]),
+                freeform_item("org.example", "custom.key", vec![data_atom(1, b"custom")]),
+            ],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["free prompt", "custom"]);
+        assert_eq!(keywords(&scan), [Some("prompt"), Some("custom.key")]);
+        assert_eq!(scan.records[0].label, "prompt");
+        assert_eq!(scan.records[1].label, "key");
+        assert_eq!(
+            details(&scan)[0],
+            Some("origin=freeform;namespace=com.apple.quicktime")
+        );
+    }
+
+    #[test]
+    fn reads_itunes_style_items_under_ilst_without_keys() {
+        let file = mdta_file(
+            &[],
+            vec![named_item(b"\xA9cmt", vec![data_atom(1, b"a legacy comment")])],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["a legacy comment"]);
+        assert_eq!(scan.records[0].source, Source::Mp4Meta);
+        assert_eq!(scan.records[0].label, "Comment");
+        assert_eq!(scan.records[0].keyword.as_deref(), Some("\u{a9}cmt"));
+    }
+
+    // ---- meta の形式判別 ----
+
+    #[test]
+    fn reads_metadata_from_64bit_sized_atoms() {
+        let file = mp4(
+            b"isom",
+            vec![atom64(
+                b"moov",
+                &atom64(
+                    b"udta",
+                    &iso_meta(vec![
+                        keys_atom(&["prompt"]),
+                        ilst(vec![mdta_item(1, vec![data_atom(1, b"64-bit prompt")])]),
+                    ]),
+                ),
+            )],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["64-bit prompt"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn top_level_zero_size_atom_extends_to_the_end_of_the_file() {
+        let mut file = ftyp(b"isom");
+        // サイズ 0 の mdat。トップレベルではファイル末尾までとみなす。
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(b"mdat");
+        file.extend_from_slice(b"the rest of the file");
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn reads_both_quicktime_and_iso_meta_layouts() {
+        let quicktime = mp4(
+            b"qt  ",
+            vec![atom(
+                b"moov",
+                &atom(
+                    b"udta",
+                    &quicktime_meta(vec![
+                        keys_atom(&["prompt"]),
+                        ilst(vec![mdta_item(1, vec![data_atom(1, b"qt prompt")])]),
+                    ]),
+                ),
+            )],
+        );
+        let quicktime_scan = super::scan(&quicktime).expect("isobmff");
+        assert_eq!(bodies(&quicktime_scan), ["qt prompt"]);
+        assert_eq!(quicktime_scan.format, Format::Mov);
+
+        let iso = mdta_file(&["prompt"], vec![mdta_item(1, vec![data_atom(1, b"iso prompt")])]);
+        let iso_scan = super::scan(&iso).expect("isobmff");
+        assert_eq!(bodies(&iso_scan), ["iso prompt"]);
+    }
+
+    #[test]
+    fn meta_without_hdlr_layout_is_reported_incomplete() {
+        // version/flags 無し・hdlr 無しの meta。どちらの形式とも判定できない。
+        let mut meta_payload = b"nope".to_vec();
+        meta_payload.extend_from_slice(&keys_atom(&["prompt"]));
+        meta_payload.extend_from_slice(&ilst(vec![mdta_item(1, vec![data_atom(1, b"x")])]));
+        let file = mp4(
+            b"isom",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"meta", &meta_payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::StructureUnresolved));
+    }
+
+    // ---- 旧式 udta ----
+
+    #[test]
+    fn reads_legacy_udta_text_entries_by_language_code() {
+        let mut payload = Vec::new();
+        let mac_text = b"Mac text";
+        payload.extend_from_slice(&((mac_text.len() + 4) as u16).to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(mac_text);
+        let utf8_text = "ISO text".as_bytes();
+        payload.extend_from_slice(&((utf8_text.len() + 4) as u16).to_be_bytes());
+        payload.extend_from_slice(&0x400u16.to_be_bytes());
+        payload.extend_from_slice(utf8_text);
+
+        let file = mp4(
+            b"qt  ",
+            vec![atom(
+                b"moov",
+                &atom(
+                    b"udta",
+                    &[
+                        atom(b"\xA9cmt", &payload),
+                        atom(b"\xA9nam", &payload[..(mac_text.len() + 4)]),
+                    ]
+                    .concat(),
+                ),
+            )],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["Mac text", "ISO text", "Mac text"]);
+        assert!(scan.records.iter().all(|record| record.source == Source::Mp4Legacy));
+        assert_eq!(scan.records[0].label, "Comment");
+        assert_eq!(scan.records[0].detail.as_deref(), Some("decoding=mac-approx"));
+        assert_eq!(scan.records[1].detail, None);
+        assert_eq!(scan.records[2].label, "Title");
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn legacy_udta_size_field_excluding_the_header_is_accepted() {
+        // Apple や ffmpeg は「サイズ＝テキスト長」で書く（仕様の「ヘッダを含む」と違う）。
+        let text = b"a title";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&0x55C4u16.to_be_bytes());
+        payload.extend_from_slice(text);
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9nam", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["a title"]);
+        assert_eq!(scan.records[0].label, "Title");
+        assert_eq!(scan.records[0].detail, None);
+    }
+
+    #[test]
+    fn legacy_udta_unspecified_macintosh_language_is_treated_as_mac() {
+        let text = b"unspecified";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&((text.len() + 4) as u16).to_be_bytes());
+        payload.extend_from_slice(&0x7FFFu16.to_be_bytes());
+        payload.extend_from_slice(text);
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9des", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["unspecified"]);
+        assert_eq!(scan.records[0].detail.as_deref(), Some("decoding=mac-approx"));
+    }
+
+    #[test]
+    fn legacy_udta_without_entry_structure_falls_back_to_heuristic_decoding() {
+        let file = mp4(
+            b"qt  ",
+            vec![atom(
+                b"moov",
+                &atom(b"udta", &atom(b"\xA9cmt", b"plain legacy text")),
+            )],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["plain legacy text"]);
+        assert_eq!(scan.records[0].detail.as_deref(), Some("decoding=heuristic"));
+    }
+
+    // ---- XMP ----
+
+    #[test]
+    fn reads_xmp_from_udta_xmp_atom_and_xmp_uuid() {
+        let packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:d='http://purl.org/dc/elements/1.1/'><d:description>mp4 xmp</d:description></rdf:Description></rdf:RDF></x:xmpmeta>";
+        let mut uuid_payload = XMP_UUID.to_vec();
+        uuid_payload.extend_from_slice(packet);
+        let file = mp4(
+            b"isom",
+            vec![atom(
+                b"moov",
+                &atom(
+                    b"udta",
+                    &[atom(b"XMP_", packet), atom(b"uuid", &uuid_payload)].concat(),
+                ),
+            )],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["mp4 xmp", "mp4 xmp"]);
+        assert!(scan.records.iter().all(|record| record.source == Source::Mp4Xmp));
+    }
+
+    #[test]
+    fn ignores_uuid_atoms_with_other_usertypes() {
+        let mut payload = [0u8; 16].to_vec();
+        payload.extend_from_slice(b"not xmp");
+        let file = mp4(
+            b"isom",
+            vec![atom(b"moov", &atom(b"uuid", &payload))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, None);
+    }
+
+    // ---- 上限・復旧・フォールバック ----
+
+    #[test]
+    fn nested_zero_size_atom_marks_records_unproven() {
+        // ilst のサイズが 0。親（meta）の終端までとみなす復旧経路。
+        let item = mdta_item(1, vec![data_atom(1, b"recovered prompt")]);
+        let meta = iso_meta(vec![keys_atom(&["prompt"]), atom_size_zero(b"ilst", &item)]);
+        let file = mp4(b"isom", vec![atom(b"moov", &atom(b"udta", &meta))]);
+
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["recovered prompt"]);
+        assert_eq!(
+            scan.records[0].detail.as_deref(),
+            Some(AV_FALLBACK_UNPROVEN)
+        );
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::StructureUnresolved));
+    }
+
+    #[test]
+    fn fallback_search_finds_moov_after_a_broken_top_level_atom() {
+        let moov = atom(
+            b"moov",
+            &atom(
+                b"udta",
+                &iso_meta(vec![
+                    keys_atom(&["prompt"]),
+                    ilst(vec![mdta_item(1, vec![data_atom(1, b"fallback prompt")])]),
+                ]),
+            ),
+        );
+        // 先頭にサイズ不正の atom を置いて主経路を壊す。
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(b"junk");
+        file.extend_from_slice(&atom(b"mdat", b"payload"));
+        file.extend_from_slice(&moov);
+
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["fallback prompt"]);
+        assert_eq!(
+            scan.records[0].detail.as_deref(),
+            Some(AV_FALLBACK_UNPROVEN)
+        );
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::StructureUnresolved));
+    }
+
+    #[test]
+    fn fallback_signature_inside_mdat_never_yields_unmarked_records() {
+        // メディア本体の中に moov シグネチャ様のバイト列を置く。主経路が壊れて
+        // フォールバックが拾った場合でも、印の無いレコードは出ない。
+        let fake_meta = iso_meta(vec![
+            keys_atom(&["prompt"]),
+            ilst(vec![mdta_item(1, vec![data_atom(1, b"fake payload prompt")])]),
+        ]);
+        let fake_moov = atom(b"moov", &atom(b"udta", &fake_meta));
+        let mut mdat_payload = b"media bytes".to_vec();
+        mdat_payload.extend_from_slice(&fake_moov);
+        mdat_payload.extend_from_slice(b"media bytes");
+
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(b"junk");
+        file.extend_from_slice(&atom(b"mdat", &mdat_payload));
+
+        let scan = scan(&file).expect("isobmff");
+        assert!(!scan.records.is_empty());
+        for record in &scan.records {
+            assert!(
+                record
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.split(';').any(|token| token == AV_FALLBACK_UNPROVEN)),
+                "unmarked record: {record:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_that_finds_nothing_reports_fallback_failed() {
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(b"junk");
+        file.extend_from_slice(&atom(b"mdat", b"no moov here"));
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::FallbackNotFound));
+    }
+
+    #[test]
+    fn normal_skip_of_mdat_payload_does_not_produce_records_or_incomplete() {
+        let mut mdat = b"prompt = not metadata".to_vec();
+        mdat.extend_from_slice(&atom(b"moov", b"fake inside mdat"));
+        let file = mp4(
+            b"isom",
+            vec![
+                atom(b"mdat", &mdat),
+                atom(
+                    b"moov",
+                    &atom(
+                        b"udta",
+                        &iso_meta(vec![
+                            keys_atom(&["prompt"]),
+                            ilst(vec![mdta_item(1, vec![data_atom(1, b"real prompt")])]),
+                        ]),
+                    ),
+                ),
+            ],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["real prompt"]);
+        assert_eq!(scan.incomplete, None);
+        assert_eq!(scan.records[0].detail, None);
+    }
+
+    #[test]
+    fn per_block_tag_limit_is_reported_incomplete() {
+        let keys: Vec<String> = (0..4097).map(|index| format!("key{index}")).collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let items: Vec<Vec<u8>> = (1..=4097)
+            .map(|index| mdta_item(index as u32, vec![data_atom(1, format!("v{index}").as_bytes())]))
+            .collect();
+        let file = mdta_file(&key_refs, items);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn total_record_limit_is_reported_incomplete() {
+        // 1つの meta に複数の ilst を置き、ブロック上限（4096）を避けて
+        // ファイル全体の上限 16384 に当てる。
+        let keys: Vec<String> = (0..4096).map(|index| format!("key{index}")).collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let mut children = vec![keys_atom(&key_refs)];
+        for _ in 0..5 {
+            let items: Vec<Vec<u8>> = (1..=4096)
+                .map(|index| {
+                    mdta_item(index as u32, vec![data_atom(1, format!("v{index}").as_bytes())])
+                })
+                .collect();
+            children.push(ilst(items));
+        }
+        let file = mp4(
+            b"isom",
+            vec![atom(b"moov", &atom(b"udta", &iso_meta(children)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn depth_limit_is_reported_incomplete() {
+        let mut payload = atom(
+            b"udta",
+            &iso_meta(vec![
+                keys_atom(&["prompt"]),
+                ilst(vec![mdta_item(1, vec![data_atom(1, b"deep prompt")])]),
+            ]),
+        );
+        for _ in 0..20 {
+            payload = atom(b"trak", &payload);
+        }
+        let file = mp4(b"isom", vec![atom(b"moov", &payload)]);
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn truncated_inputs_never_panic() {
+        let file = mdta_file(
+            &["prompt"],
+            vec![mdta_item(1, vec![data_atom(1, b"a prompt")])],
+        );
+        for length in 0..file.len() {
+            let _ = scan(&file[..length]);
+        }
+        let garbage: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        let mut random = ftyp(b"isom");
+        random.extend_from_slice(&garbage);
+        let _ = scan(&random);
+    }
+}

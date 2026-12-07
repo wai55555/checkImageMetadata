@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::record::{self, RecordView};
-use crate::{jpeg, output, png, tiff, xmp};
+use crate::{isobmff, jpeg, output, png, tiff, xmp};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StealthPolicy {
@@ -43,6 +43,74 @@ pub enum Format {
     Png,
     Jpeg,
     Webp,
+    Mp4,
+    Mov,
+    M4a,
+    Mkv,
+    Webm,
+    Flac,
+    Mp3,
+    Opus,
+    Vorbis,
+    Wav,
+    Aiff,
+    Gif,
+}
+
+impl Format {
+    /// CLI の見出しに使う形式名。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WebP",
+            Self::Mp4 => "MP4",
+            Self::Mov => "MOV",
+            Self::M4a => "M4A",
+            Self::Mkv => "MKV",
+            Self::Webm => "WebM",
+            Self::Flac => "FLAC",
+            Self::Mp3 => "MP3",
+            Self::Opus => "Opus",
+            Self::Vorbis => "Vorbis",
+            Self::Wav => "WAV",
+            Self::Aiff => "AIFF",
+            Self::Gif => "GIF",
+        }
+    }
+}
+
+/// メタデータ走査の完了状態（仕様書 §6.4.6）。
+///
+/// 3.0.0 では本件の新形式（AV）でのみ意味を持つ。既存画像形式（PNG／JPEG／WebP）は
+/// 常に [`Self::Complete`] を返す。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScanCompletion {
+    #[default]
+    Complete,
+    Incomplete,
+}
+
+/// 未完の理由を表す構造化された定数（仕様書 §6.4.6）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanIncompleteReason {
+    /// 構造の未解決。破損・復旧経路・フォールバック回収を含む。
+    StructureUnresolved,
+    /// 上限による打ち切り（ブロックのスキップ、件数打ち切り等）。
+    LimitReached,
+    /// フォールバックでも到達できず。
+    FallbackNotFound,
+}
+
+impl ScanIncompleteReason {
+    /// 構造化された文字列定数。利用側はこの値で判定する。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StructureUnresolved => "structure-unresolved",
+            Self::LimitReached => "limit-reached",
+            Self::FallbackNotFound => "fallback-failed",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +123,16 @@ pub struct ScanOutcome {
     pub saw_exif: bool,
     /// PNG: CLI の tail 案内文言の条件。
     pub comfy_tail_notice: bool,
+    /// 完了／未完。既存画像形式では常に完了。
+    pub completion: ScanCompletion,
+    /// 未完の理由（完了なら None）。
+    pub incomplete_reason: Option<ScanIncompleteReason>,
+}
+
+impl ScanOutcome {
+    pub fn is_complete(&self) -> bool {
+        self.completion == ScanCompletion::Complete
+    }
 }
 
 #[derive(Debug)]
@@ -92,7 +170,7 @@ fn format_of(bytes: &[u8]) -> Option<Format> {
     } else if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
         Some(Format::Jpeg)
     } else {
-        None
+        isobmff::detect(bytes)
     }
 }
 
@@ -265,8 +343,33 @@ pub fn scan_file(
                 outcome.record_count += 1;
             }
         }
+        Format::Mp4 | Format::Mov | Format::M4a => {
+            if let Some(scan) = isobmff::scan(&mmap) {
+                for record in &scan.records {
+                    sink.on_record(record);
+                    outcome.record_count += 1;
+                }
+                set_av_completion(&mut outcome, scan.incomplete);
+            }
+        }
+        // 以降の形式は各 Phase で検出を追加する。
+        _ => {}
     }
     Ok(outcome)
+}
+
+/// AV 形式の未完状態を `ScanOutcome` へ反映する（仕様書 §6.4.6）。
+fn set_av_completion(outcome: &mut ScanOutcome, incomplete: Option<ScanIncompleteReason>) {
+    match incomplete {
+        Some(reason) => {
+            outcome.completion = ScanCompletion::Incomplete;
+            outcome.incomplete_reason = Some(reason);
+        }
+        None => {
+            outcome.completion = ScanCompletion::Complete;
+            outcome.incomplete_reason = None;
+        }
+    }
 }
 
 /// CLI 用：見出し・案内文言・レコード出力を mmap と同じフレーム内で行う。
@@ -1005,6 +1108,35 @@ fn webp_records(mmap: &[u8]) -> Vec<record::RecordView<'_>> {
     records
 }
 
+/// 動画・音声（Phase 1 は ISOBMFF）の出力。見出し→レコード→未完表示行の順に書く。
+/// 未完はエラーではないため終了コードは変えない（仕様書 §6.4.7）。
+fn extract_av_metadata<W: Write + ?Sized>(
+    mmap: &[u8],
+    path: &str,
+    format: Format,
+    writer: &mut W,
+) -> Result<(usize, Option<ScanIncompleteReason>), ScanError> {
+    let Some(scan) = isobmff::scan(mmap) else {
+        return Ok((0, None));
+    };
+    writeln!(writer, "=== {} File: {} ===", format.name(), path)?;
+    let mut sink = output::TextSink::default();
+    for record in scan.records {
+        sink.push_record(record);
+    }
+    let found = !sink.is_empty();
+    let record_count = sink.len();
+    sink.flush(writer)?;
+    if !found {
+        writeln!(writer, "(No metadata detected)")?;
+    }
+    if let Some(reason) = scan.incomplete {
+        // 未完表示行は新形式（AV）でのみ出す（仕様書 §6.4.6 / §6.4.7）。
+        writeln!(writer, "(Scan incomplete: {})", reason.as_str())?;
+    }
+    Ok((record_count, scan.incomplete))
+}
+
 fn extract_exif_metadata<W: Write + ?Sized>(
     mmap: &[u8],
     path: &str,
@@ -1067,6 +1199,7 @@ fn extract_universal_metadata<W: Write + ?Sized>(
                 record_count,
                 saw_exif: false,
                 comfy_tail_notice,
+                ..ScanOutcome::default()
             })
         }
         Format::Jpeg => {
@@ -1079,6 +1212,7 @@ fn extract_universal_metadata<W: Write + ?Sized>(
                 record_count,
                 saw_exif,
                 comfy_tail_notice: false,
+                ..ScanOutcome::default()
             })
         }
         Format::Webp => {
@@ -1088,8 +1222,24 @@ fn extract_universal_metadata<W: Write + ?Sized>(
                 record_count,
                 saw_exif: false,
                 comfy_tail_notice: false,
+                ..ScanOutcome::default()
             })
         }
+        Format::Mp4 | Format::Mov | Format::M4a => {
+            let (record_count, incomplete) = extract_av_metadata(&mmap, &display_path, format, writer)?;
+            let mut outcome = ScanOutcome {
+                format: Some(format),
+                record_count,
+                ..ScanOutcome::default()
+            };
+            set_av_completion(&mut outcome, incomplete);
+            Ok(outcome)
+        }
+        // 以降の形式は各 Phase で検出と出力を追加する。
+        _ => Ok(ScanOutcome {
+            format: Some(format),
+            ..ScanOutcome::default()
+        }),
     }
 }
 
