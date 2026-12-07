@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::record::{self, RecordView};
-use crate::{isobmff, jpeg, matroska, output, png, tiff, xmp};
+use crate::{flac, isobmff, jpeg, matroska, output, png, tiff, xmp};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StealthPolicy {
@@ -170,7 +170,9 @@ fn format_of(bytes: &[u8]) -> Option<Format> {
     } else if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
         Some(Format::Jpeg)
     } else {
-        isobmff::detect(bytes).or_else(|| matroska::detect(bytes))
+        isobmff::detect(bytes)
+            .or_else(|| matroska::detect(bytes))
+            .or_else(|| flac::detect(bytes))
     }
 }
 
@@ -347,7 +349,8 @@ pub fn scan_file(
         | Format::Mov
         | Format::M4a
         | Format::Mkv
-        | Format::Webm => {
+        | Format::Webm
+        | Format::Flac => {
             if let Some((records, incomplete)) = av_records(&mmap, format) {
                 for record in &records {
                     sink.on_record(record);
@@ -374,6 +377,7 @@ fn av_records(
         Format::Mkv | Format::Webm => {
             matroska::scan(mmap).map(|scan| (scan.records, scan.incomplete))
         }
+        Format::Flac => flac::scan(mmap).map(|scan| (scan.records, scan.incomplete)),
         _ => None,
     }
 }
@@ -1249,7 +1253,8 @@ fn extract_universal_metadata<W: Write + ?Sized>(
         | Format::Mov
         | Format::M4a
         | Format::Mkv
-        | Format::Webm => {
+        | Format::Webm
+        | Format::Flac => {
             let (record_count, incomplete) =
                 extract_av_metadata(&mmap, &display_path, format, writer)?;
             let mut outcome = ScanOutcome {

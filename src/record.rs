@@ -93,6 +93,12 @@ impl DetailTokens {
         self.tokens.push(format!("{name}={value}"));
     }
 
+    /// 別のトークン列を後ろへ連結する。
+    pub(crate) fn extend(&mut self, other: DetailTokens) {
+        self.tokens.extend(other.tokens);
+        self.sanitized |= other.sanitized;
+    }
+
     pub(crate) fn finish(mut self) -> Option<Cow<'static, str>> {
         if self.sanitized {
             self.tokens.push("sanitized".to_owned());

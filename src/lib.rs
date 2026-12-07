@@ -5,6 +5,8 @@
 
 pub mod av_keys;
 pub mod extract;
+pub mod flac;
+pub mod id3;
 pub mod isobmff;
 pub mod jpeg;
 pub mod keywords;
@@ -14,6 +16,7 @@ pub mod png;
 pub mod record;
 mod shift_jis;
 pub mod tiff;
+mod vorbis_comment;
 pub mod xmp;
 
 pub use av_keys::{AvKeyEntry, AvKeyRole};
