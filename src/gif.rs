@@ -66,6 +66,12 @@ pub fn scan(bytes: &[u8]) -> Option<GifScan> {
     let mut cursor = 13usize;
     if let Some(skip) = color_table_len(descriptor[4]) {
         cursor = cursor.saturating_add(skip);
+        if cursor > bytes.len() {
+            // 宣言された大域カラーテーブルがファイル末尾を超えている。後続ブロックの
+            // 有無を判定できないため未完とする。
+            walker.mark(ScanIncompleteReason::StructureUnresolved);
+            return Some(walker.finish(format));
+        }
     }
     walker.walk(bytes, cursor);
     Some(walker.finish(format))
@@ -636,7 +642,23 @@ mod tests {
         );
     }
 
-    // ---- 上限 ----
+    #[test]
+    fn a_truncated_global_color_table_is_reported_incomplete() {
+        // 768 バイトの大域カラーテーブルを宣言し、途中で切る。
+        let mut file = b"GIF89a".to_vec();
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&[0x87, 0, 0]); // 256 色の大域カラーテーブル
+        file.extend_from_slice(&[0u8; 16]);
+        let scan = scan(&file).expect("gif");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    // ---- 上限 ----    // ---- 上限 ----
 
     #[test]
     fn comment_larger_than_the_limit_is_skipped_as_incomplete() {

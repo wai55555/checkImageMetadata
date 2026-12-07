@@ -142,6 +142,7 @@ pub fn scan(bytes: &[u8]) -> Option<OggScan> {
         records: Vec::new(),
         incomplete: None,
         streams: Vec::new(),
+        stream_index: std::collections::HashMap::new(),
         next_stream_index: 0,
     };
     let mut cursor = 0usize;
@@ -194,6 +195,8 @@ struct Walker {
     records: Vec<RecordView<'static>>,
     incomplete: Option<ScanIncompleteReason>,
     streams: Vec<(u32, StreamState)>,
+    /// シリアル番号から `streams` の位置を引く索引（ページあたり定数時間）。
+    stream_index: std::collections::HashMap<u32, usize>,
     next_stream_index: usize,
 }
 
@@ -205,12 +208,8 @@ impl Walker {
     }
 
     fn stream_position(&mut self, serial: u32) -> usize {
-        if let Some(position) = self
-            .streams
-            .iter()
-            .position(|(known_serial, _)| *known_serial == serial)
-        {
-            return position;
+        if let Some(position) = self.stream_index.get(&serial) {
+            return *position;
         }
         let index = self.next_stream_index;
         self.next_stream_index += 1;
@@ -224,7 +223,9 @@ impl Walker {
                 done: false,
             },
         ));
-        self.streams.len() - 1
+        let position = self.streams.len() - 1;
+        self.stream_index.insert(serial, position);
+        position
     }
 
     fn handle_page(&mut self, page: &Page<'_>) {
@@ -596,6 +597,25 @@ mod tests {
         let scan = scan(&file).expect("ogg");
         assert_eq!(bodies(&scan), ["vendor", "a cat"]);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn many_distinct_streams_are_indexed_without_quadratic_scanning() {
+        // シリアル番号がすべて異なる小ページを大量に並べる。線形探索だと
+        // ページ数×ストリーム数の比較になり、この規模では事実上終わらない。
+        let pages = 60_000u32;
+        let mut file = packet_page(0, 0x02, &[&opus_head()]);
+        for serial in 1..=pages {
+            file.extend_from_slice(&page(serial, 0, &[1], &[0x00]));
+        }
+        let started = std::time::Instant::now();
+        let scan = scan(&file).expect("ogg");
+        let elapsed = started.elapsed();
+        assert!(scan.records.is_empty() || scan.records.len() == 0);
+        assert!(
+            elapsed.as_secs() < 10,
+            "stream lookup took {elapsed:?} for {pages} pages"
+        );
     }
 
     #[test]

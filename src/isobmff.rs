@@ -44,25 +44,60 @@ pub struct IsobmffScan {
     pub incomplete: Option<ScanIncompleteReason>,
 }
 
+/// トップレベルに現れる代表的な atom 種別。`ftyp` を持たない古典的な
+/// QuickTime ファイルを見分けるために使う。
+const TOP_LEVEL_KINDS: [&[u8; 4]; 9] = [
+    b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot", b"uuid", b"junk", b"meta",
+];
+
 /// マジックバイトから ISOBMFF かどうかと `format` の報告値を決める。
 ///
-/// `ftyp` の major brand で `M4A` / `M4B` / `M4P` 系を `M4a`、`qt  ` を `Mov`、
+/// `ftyp` があれば major brand で `M4A` / `M4B` / `M4P` 系を `M4a`、`qt  ` を `Mov`、
 /// それ以外を `Mp4` とする（区別し過ぎず、同一ウォークで処理する）。
+/// `ftyp` は QuickTime では任意のため、無い場合もトップレベル atom 列として
+/// 読めるなら対象にする。
 pub fn detect(bytes: &[u8]) -> Option<Format> {
-    if bytes.len() < 8 || &bytes[4..8] != b"ftyp" {
-        return None;
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        let size = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
+        if size != 0 && size != 1 && size < 8 {
+            return None;
+        }
+        let brand_offset: usize = if size == 1 { 16 } else { 8 };
+        match bytes.get(brand_offset..brand_offset.checked_add(4)?)? {
+            b"M4A " | b"M4B " | b"M4P " => return Some(Format::M4a),
+            b"qt  " => return Some(Format::Mov),
+            _ => return Some(Format::Mp4),
+        }
     }
-    let size = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
-    if size != 0 && size != 1 && size < 8 {
-        return None;
+    // `ftyp` 無し。先頭が妥当なトップレベル atom なら ISOBMFF として扱う。
+    // 形式名は brand で決められないため、古典的な QuickTime（MOV）として報告する。
+    looks_like_atom_stream(bytes).then_some(Format::Mov)
+}
+
+/// 先頭が妥当なトップレベル atom ヘッダか。
+fn looks_like_atom_stream(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(0..8) else {
+        return false;
+    };
+    let size = u32::from_be_bytes(header[0..4].try_into().expect("4 bytes"));
+    let kind: [u8; 4] = header[4..8].try_into().expect("4 bytes");
+    if !kind.iter().all(|byte| byte.is_ascii_graphic()) {
+        return false;
     }
-    let brand_offset: usize = if size == 1 { 16 } else { 8 };
-    let brand = bytes.get(brand_offset..brand_offset.checked_add(4)?)?;
-    Some(match brand {
-        b"M4A " | b"M4B " | b"M4P " => Format::M4a,
-        b"qt  " => Format::Mov,
-        _ => Format::Mp4,
-    })
+    if !TOP_LEVEL_KINDS.contains(&&kind) {
+        return false;
+    }
+    match size {
+        0 => true,
+        1 => bytes
+            .get(8..16)
+            .map(|large| u64::from_be_bytes(large.try_into().expect("8 bytes")) >= 16)
+            .unwrap_or(false),
+        size => {
+            let size = size as usize;
+            size >= 8 && size <= bytes.len()
+        }
+    }
 }
 
 /// ISOBMFF を走査する。ISOBMFF でなければ None。
@@ -227,8 +262,14 @@ impl<'a> Walker<'a> {
         Some(atom)
     }
 
-    /// コンテナとして潜る atom を歩く。
+    /// コンテナとして潜る atom を歩く。復旧印はこの階層の外へ持ち越さない。
     fn walk(&mut self, start: usize, end: usize, depth: usize) {
+        let saved_unproven = self.unproven;
+        self.walk_inner(start, end, depth);
+        self.unproven = saved_unproven;
+    }
+
+    fn walk_inner(&mut self, start: usize, end: usize, depth: usize) {
         if depth > MAX_DEPTH {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
@@ -264,6 +305,12 @@ impl<'a> Walker<'a> {
 
     /// `udta` 直下。旧式 ©xxx テキスト、`meta`、`XMP_`、XMP uuid を読む。
     fn handle_udta(&mut self, atom: &Atom<'a>) {
+        let saved_unproven = self.unproven;
+        self.handle_udta_inner(atom);
+        self.unproven = saved_unproven;
+    }
+
+    fn handle_udta_inner(&mut self, atom: &Atom<'a>) {
         let mut cursor = atom.start + atom.header_len;
         while cursor < atom.end {
             if self.steps >= MAX_ATOM_STEPS {
@@ -292,7 +339,18 @@ impl<'a> Walker<'a> {
 
     /// `meta` atom の中身。ISO 形式（version/flags あり）と QuickTime 形式
     /// （version/flags なし）を `hdlr` の位置で判別する。
+    ///
+    /// mdta の `keys` は `meta` 単位のスコープなので、外側の `keys` は退避して
+    /// この `meta` の解析が終わったら戻す。復旧印も同様に持ち越さない。
     fn handle_meta(&mut self, atom: &Atom<'a>, depth: usize) {
+        let saved_keys = std::mem::take(&mut self.keys);
+        let saved_unproven = self.unproven;
+        self.handle_meta_inner(atom, depth);
+        self.unproven = saved_unproven;
+        self.keys = saved_keys;
+    }
+
+    fn handle_meta_inner(&mut self, atom: &Atom<'a>, depth: usize) {
         if atom.len() > MAX_BLOCK_BYTES {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
@@ -395,6 +453,12 @@ impl<'a> Walker<'a> {
 
     /// `ilst` atom。項（アイテム）ごとに `data` atom を読む。
     fn handle_ilst(&mut self, atom: &Atom<'a>) {
+        let saved_unproven = self.unproven;
+        self.handle_ilst_inner(atom);
+        self.unproven = saved_unproven;
+    }
+
+    fn handle_ilst_inner(&mut self, atom: &Atom<'a>) {
         if atom.len() > MAX_BLOCK_BYTES {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
@@ -427,6 +491,12 @@ impl<'a> Walker<'a> {
 
     /// `ilst` の1項。mdta 項番、©xxx、freeform、その他の4文字キーを受ける。
     fn handle_ilst_item(&mut self, item: &Atom<'a>) {
+        let saved_unproven = self.unproven;
+        self.handle_ilst_item_inner(item);
+        self.unproven = saved_unproven;
+    }
+
+    fn handle_ilst_item_inner(&mut self, item: &Atom<'a>) {
         let mut datas: Vec<DataValue> = Vec::new();
         let mut mean: Option<String> = None;
         let mut name: Option<String> = None;
@@ -544,6 +614,11 @@ impl<'a> Walker<'a> {
         let key = kind_to_key(&atom.kind);
         let payload = atom.payload;
         if payload.is_empty() {
+            return;
+        }
+        if payload.len() > MAX_BLOCK_BYTES {
+            // ブロック上限。このブロックをスキップして他のブロックは続行する。
+            self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
         // 仕様どおりサイズが4バイトヘッダを含む形を先に試し、実在の書き手の多数派で
@@ -848,7 +923,7 @@ fn own_record(record: &RecordView<'_>) -> RecordView<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, scan, IsobmffScan, XMP_UUID};
+    use super::{detect, scan, IsobmffScan, MAX_BLOCK_BYTES, XMP_UUID};
     use crate::extract::{Format, ScanIncompleteReason};
     use crate::record::{Source, AV_FALLBACK_UNPROVEN};
 
@@ -1348,6 +1423,176 @@ mod tests {
         let scan = scan(&file).expect("isobmff");
         assert_eq!(bodies(&scan), ["plain legacy text"]);
         assert_eq!(scan.records[0].detail.as_deref(), Some("decoding=heuristic"));
+    }
+
+    // ---- ftyp 無しの QuickTime ----
+
+    #[test]
+    fn reads_ftyp_less_quicktime_files() {
+        // 古典的な .mov（ftyp 無し、wide→mdat→moov）。
+        let moov = atom(
+            b"moov",
+            &atom(
+                b"udta",
+                &iso_meta(vec![
+                    keys_atom(&["prompt"]),
+                    ilst(vec![mdta_item(1, vec![data_atom(1, b"no ftyp prompt")])]),
+                ]),
+            ),
+        );
+        let mut file = atom(b"wide", &[]);
+        file.extend_from_slice(&atom(b"mdat", b"media"));
+        file.extend_from_slice(&moov);
+
+        assert_eq!(detect(&file), Some(Format::Mov));
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["no ftyp prompt"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn a_non_atom_stream_is_not_detected_as_isobmff() {
+        assert_eq!(detect(b"RIFF\x00\x00\x00\x00WAVE"), None);
+        assert_eq!(detect(b"fLaC\x00\x00\x00\x00"), None);
+        assert_eq!(detect(b"OggS\x00\x00\x00\x00"), None);
+        // サイズがファイル長を超える atom は受けない。
+        let mut broken = 1000u32.to_be_bytes().to_vec();
+        broken.extend_from_slice(b"moov");
+        assert_eq!(detect(&broken), None);
+    }
+
+    // ---- keys のスコープ ----
+
+    #[test]
+    fn keys_are_scoped_to_their_own_meta() {
+        // 最初の meta は keys A 群、2 番目の meta は keys B 群。
+        let first = atom(
+            b"moov",
+            &atom(
+                b"udta",
+                &iso_meta(vec![
+                    keys_atom(&["prompt"]),
+                    ilst(vec![mdta_item(1, vec![data_atom(1, b"first meta")])]),
+                ]),
+            ),
+        );
+        let second_meta = iso_meta(vec![
+            keys_atom(&["workflow"]),
+            ilst(vec![mdta_item(1, vec![data_atom(1, b"second meta")])]),
+        ]);
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&first);
+        file.extend_from_slice(&atom(b"moov", &atom(b"udta", &second_meta)));
+
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["first meta", "second meta"]);
+        assert_eq!(keywords(&scan), [Some("prompt"), Some("workflow")]);
+    }
+
+    #[test]
+    fn a_meta_without_keys_does_not_reuse_an_earlier_key_table() {
+        let first = atom(
+            b"moov",
+            &atom(
+                b"udta",
+                &iso_meta(vec![
+                    keys_atom(&["prompt"]),
+                    ilst(vec![mdta_item(1, vec![data_atom(1, b"first meta")])]),
+                ]),
+            ),
+        );
+        // keys を持たない meta（数値項のみ）。
+        let second_meta = iso_meta(vec![ilst(vec![mdta_item(
+            1,
+            vec![data_atom(1, b"orphan item")],
+        )])]);
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&first);
+        file.extend_from_slice(&atom(b"moov", &atom(b"udta", &second_meta)));
+
+        let scan = super::scan(&file).expect("isobmff");
+        // 古い keys で解決されないこと（レコードにならない）。
+        assert_eq!(bodies(&scan), ["first meta"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    // ---- 復旧印のスコープ ----
+
+    #[test]
+    fn a_recovered_trak_does_not_mark_later_structural_records() {
+        // 1 つ目の trak にサイズ 0 の復旧対象 udta を置く。
+        let item = mdta_item(1, vec![data_atom(1, b"recovered prompt")]);
+        let meta = iso_meta(vec![keys_atom(&["prompt"]), atom_size_zero(b"ilst", &item)]);
+        let recovered = atom(
+            b"trak",
+            &atom(b"udta", &meta),
+        );
+        // 2 つ目の trak は構造的に正常。
+        let structural = atom(
+            b"trak",
+            &atom(
+                b"udta",
+                &iso_meta(vec![
+                    keys_atom(&["workflow"]),
+                    ilst(vec![mdta_item(1, vec![data_atom(1, b"structural workflow")])]),
+                ]),
+            ),
+        );
+        // 後続のトップレベル udta の XMP も構造的に正常。
+        let packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:d='http://purl.org/dc/elements/1.1/'><d:description>structural xmp</d:description></rdf:Description></rdf:RDF></x:xmpmeta>";
+        let file = mp4(
+            b"isom",
+            vec![
+                atom(
+                    b"moov",
+                    &[recovered, structural].concat(),
+                ),
+                atom(b"udta", &atom(b"XMP_", packet)),
+            ],
+        );
+
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(
+            bodies(&scan),
+            ["recovered prompt", "structural workflow", "structural xmp"]
+        );
+        assert_eq!(
+            scan.records[0].detail.as_deref(),
+            Some(AV_FALLBACK_UNPROVEN)
+        );
+        assert_eq!(scan.records[1].detail, None);
+        assert_eq!(scan.records[2].detail, None);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    // ---- 旧式 udta の上限 ----
+
+    #[test]
+    fn legacy_udta_text_over_the_block_limit_is_skipped_as_incomplete() {
+        let oversized = atom(b"\xA9cmt", &vec![b'x'; MAX_BLOCK_BYTES + 1]);
+        let file = mp4(
+            b"qt  ",
+            vec![atom(
+                b"moov",
+                &atom(
+                    b"udta",
+                    &[
+                        oversized,
+                        iso_meta(vec![
+                            keys_atom(&["prompt"]),
+                            ilst(vec![mdta_item(1, vec![data_atom(1, b"kept prompt")])]),
+                        ]),
+                    ]
+                    .concat(),
+                ),
+            )],
+        );
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["kept prompt"]);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     // ---- XMP ----

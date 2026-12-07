@@ -119,11 +119,15 @@ pub fn scan_mp3(bytes: &[u8]) -> Id3Scan {
         }
     }
     // 末尾のフッタ（`3DI`）を見た場合だけ、直前のタグをもう1つ読む。
+    // 求めた開始位置が先頭タグの範囲内なら、同じタグを二重に読まない。
     if let Some(start) = tail_tag_start(bytes) {
-        let tag = scan(&bytes[start..]);
-        out.records.extend(tag.records);
-        if tag.incomplete.is_some() && out.incomplete.is_none() {
-            out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+        let leading_end = tag_len(bytes).unwrap_or(0);
+        if start >= leading_end {
+            let tag = scan(&bytes[start..]);
+            out.records.extend(tag.records);
+            if tag.incomplete.is_some() && out.incomplete.is_none() {
+                out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+            }
         }
     }
     out
@@ -222,8 +226,9 @@ fn scan_tag(payload: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
             &mut retry,
         );
         if retried.is_ok() && retry.len() > records.len() {
-            records = retry;
-            out.records.extend(records);
+            // 復旧経路（読み直し）で回収したため、未完として返す（§6.4.6）。
+            out.records.extend(retry);
+            out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
             return;
         }
     }
@@ -705,8 +710,9 @@ fn split_nul(data: &[u8], encoding: u8) -> (&[u8], &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::{looks_like_mpeg_audio, scan, scan_mp3, tag_len, Id3Scan};
-    use std::io::Write;
+    use crate::extract::ScanIncompleteReason;
     use crate::record::Source;
+    use std::io::Write;
 
     fn synchsafe(value: usize) -> [u8; 4] {
         [
@@ -892,15 +898,21 @@ mod tests {
 
     #[test]
     fn v24_non_conforming_plain_frame_sizes_are_retried() {
-        // 2.4 タグだがフレームサイズを通常バイナリで書いている。
+        // 2.4 タグだがフレームサイズを通常バイナリで書いている。128 バイト以上の
+        // フレームでないと synchsafe と通常バイナリの差が出ない。
+        let long = "n".repeat(200);
         let mut frame = b"TIT2".to_vec();
-        let payload = text(3, b"non-conforming tag");
+        let payload = text(3, long.as_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(&[0, 0]);
         frame.extend_from_slice(&payload);
         let scan = scan(&tag(4, 0, &frame));
-        assert_eq!(bodies(&scan), ["non-conforming tag"]);
-        assert_eq!(scan.incomplete, None);
+        assert_eq!(bodies(&scan), [long.as_str()]);
+        // 読み直し（復旧経路）で回収したため未完。
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     #[test]
@@ -1052,6 +1064,22 @@ mod tests {
         let scan = scan_mp3(&file);
         assert_eq!(bodies(&scan), ["head title", "tail prompt"]);
         assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn a_single_footer_tag_is_not_read_twice() {
+        // 2.4 タグ 1 個だけ（フッタ付き）。先頭タグと末尾タグは同一なので二重に読まない。
+        let mut frames = frame_v24(b"TIT2", 0, &text(3, b"only tag"));
+        let mut tag_bytes = b"ID3\x04\x00\x10".to_vec();
+        let size = frames.len() + 10;
+        tag_bytes.extend_from_slice(&synchsafe(size));
+        tag_bytes.append(&mut frames);
+        let mut footer = b"3DI\x04\x00\x10".to_vec();
+        footer.extend_from_slice(&synchsafe(size));
+        tag_bytes.extend_from_slice(&footer);
+
+        let scan = scan_mp3(&tag_bytes);
+        assert_eq!(bodies(&scan), ["only tag"]);
     }
 
     #[test]

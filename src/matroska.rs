@@ -69,6 +69,39 @@ const SEGMENT_CHILD_IDS: [u64; 9] = [
     ID_SEGMENT,
 ];
 
+/// `Info` の子として有効な要素 ID（構造的終端の判定用）。
+const INFO_CHILD_IDS: [u64; 7] = [
+    0x2AD7_B1, // TimestampScale
+    0x4489,    // Duration
+    0x4461,    // DateUTC
+    0x73A4,    // SegmentUID
+    ID_TITLE,
+    ID_MUXING_APP,
+    ID_WRITING_APP,
+];
+
+/// `SeekHead` の子として有効な要素 ID。
+const SEEK_HEAD_CHILD_IDS: [u64; 1] = [ID_SEEK];
+
+/// `Tags` の子として有効な要素 ID。
+const TAGS_CHILD_IDS: [u64; 1] = [ID_TAG];
+
+/// `Tracks` の子として有効な要素 ID。
+const TRACKS_CHILD_IDS: [u64; 1] = [0xAE];
+
+/// unknown-size 要素の子として有効な要素 ID の集合。
+fn unknown_size_children(id: u64) -> &'static [u64] {
+    match id {
+        ID_CLUSTER => &CLUSTER_CHILD_IDS,
+        ID_INFO => &INFO_CHILD_IDS,
+        ID_SEEK_HEAD => &SEEK_HEAD_CHILD_IDS,
+        ID_TAGS => &TAGS_CHILD_IDS,
+        0x1654_AE6B => &TRACKS_CHILD_IDS, // Tracks
+        // 子の集合が不明な要素は、Segment の子が現れた時点で終端とみなす。
+        _ => &[],
+    }
+}
+
 /// Cluster の子として有効な要素 ID（構造的終端の判定用）。
 const CLUSTER_CHILD_IDS: [u64; 6] = [
     0xE7, // Timecode
@@ -141,6 +174,7 @@ pub fn scan(bytes: &[u8]) -> Option<MatroskaScan> {
     let format = detect(bytes)?;
     let mut walker = Walker::new(bytes);
     let mut cursor = 0usize;
+    let mut reached_segment = false;
     while cursor < bytes.len() {
         if !walker.tick() {
             break;
@@ -149,12 +183,21 @@ pub fn scan(bytes: &[u8]) -> Option<MatroskaScan> {
             break;
         };
         if element.id == ID_SEGMENT {
+            reached_segment = true;
             let data_start = cursor + element.header_len;
             let data_end = match element.size {
-                Some(size) => usize::try_from(size)
+                Some(size) => match usize::try_from(size)
                     .ok()
                     .and_then(|size| data_start.checked_add(size))
-                    .map_or(bytes.len(), |end| end.min(bytes.len())),
+                {
+                    Some(end) if end <= bytes.len() => end,
+                    // Segment の宣言サイズが実ファイル長を超える（切り詰め）。
+                    // 欠けた末尾に後続要素があったか判定できないため未完とする。
+                    _ => {
+                        walker.mark(ScanIncompleteReason::StructureUnresolved);
+                        bytes.len()
+                    }
+                },
                 // Segment が unknown-size の場合はファイル末尾まで。
                 None => bytes.len(),
             };
@@ -167,6 +210,10 @@ pub fn scan(bytes: &[u8]) -> Option<MatroskaScan> {
             };
             cursor = end;
         }
+    }
+    if !reached_segment {
+        // Segment に到達しないまま走査が壊れた。対象メタデータを読めていない。
+        walker.mark(ScanIncompleteReason::StructureUnresolved);
     }
     Some(MatroskaScan {
         format,
@@ -327,10 +374,34 @@ impl<'a> Walker<'a> {
                         return;
                     }
                 },
-                // Segment 直下の unknown-size 要素は Segment の終端までとみなす。
-                None => end,
+                // unknown-size のマスター要素は、Cluster に限らず構造的終端で終わりを
+                // 決める（子として無効で祖先階層で有効な要素 ID が現れた時点）。
+                None => match self.skip_unknown_element(
+                    payload_start,
+                    end,
+                    unknown_size_children(element.id),
+                ) {
+                    Some(next) => next,
+                    None => {
+                        if element.id == ID_CLUSTER {
+                            self.fallback_from(payload_start, end);
+                        } else {
+                            self.mark(ScanIncompleteReason::StructureUnresolved);
+                        }
+                        return;
+                    }
+                },
             };
             match element.id {
+                ID_CLUSTER if element.size.is_none() => {
+                    // Cluster の中身は対象外。終端の位置まで読み飛ばす。
+                    if end_pos <= cursor {
+                        self.mark(ScanIncompleteReason::StructureUnresolved);
+                        return;
+                    }
+                    cursor = end_pos;
+                    continue;
+                }
                 ID_SEEK_HEAD => {
                     self.cover(cursor, end_pos);
                     self.parse_seek_head(payload_start, end_pos);
@@ -346,19 +417,6 @@ impl<'a> Walker<'a> {
                         self.parse_tags(payload_start, end_pos);
                     }
                 }
-                ID_CLUSTER if element.size.is_none() => {
-                    // 段階 (1): 構造的終端で後続の Segment 子要素へ進む。
-                    match self.skip_unknown_cluster(payload_start, end) {
-                        Some(next) => {
-                            cursor = next;
-                            continue;
-                        }
-                        None => {
-                            self.fallback_from(payload_start, end);
-                            return;
-                        }
-                    }
-                }
                 _ => {}
             }
             if end_pos <= cursor {
@@ -369,11 +427,17 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// unknown-size Cluster を構造的終端まで読み飛ばし、Cluster が終わる位置を返す。
+    /// unknown-size のマスター要素を構造的終端まで読み飛ばし、終わる位置を返す。
     ///
-    /// その階層（Cluster）の子として無効で祖先（Segment）で有効な要素 ID が現れた
-    /// 時点で終端したとみなす。Void と CRC-32 は全階層で有効なため終端の合図にしない。
-    fn skip_unknown_cluster(&mut self, start: usize, end: usize) -> Option<usize> {
+    /// その階層の子として無効（`child_ids` に無い）で祖先（Segment）で有効な要素 ID が
+    /// 現れた時点で終端したとみなす。Void と CRC-32 は全階層で有効なため終端の合図に
+    /// しない。
+    fn skip_unknown_element(
+        &mut self,
+        start: usize,
+        end: usize,
+        child_ids: &[u64],
+    ) -> Option<usize> {
         let mut cursor = start;
         while cursor < end {
             if !self.tick() {
@@ -389,10 +453,10 @@ impl<'a> Walker<'a> {
                 }
                 continue;
             }
-            if SEGMENT_CHILD_IDS.contains(&element.id) && !CLUSTER_CHILD_IDS.contains(&element.id) {
+            if SEGMENT_CHILD_IDS.contains(&element.id) && !child_ids.contains(&element.id) {
                 return Some(cursor);
             }
-            // Cluster の子（または未知の ID）はサイズで読み飛ばす。
+            // その階層の子（または未知の ID）はサイズで読み飛ばす。
             let size = usize::try_from(element.size?).ok()?;
             cursor = cursor.checked_add(element.header_len)?.checked_add(size)?;
             if cursor > end {
@@ -1358,6 +1422,69 @@ mod tests {
         let scan = scan(&file).expect("matroska");
         assert_eq!(bodies(&scan), ["live prompt"]);
         assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn unknown_size_info_terminates_so_later_tags_are_read() {
+        // Info が unknown-size。子として無効で Segment 子の Tags が現れた時点で終端。
+        let mut info_payload = element(&ID_TITLE, b"a title");
+        info_payload.extend_from_slice(&element(&ID_MUXING_APP, b"muxer"));
+        let mut segment = unknown_size_element(&ID_INFO, &info_payload);
+        segment.extend_from_slice(&tags(&tag(&simple_tag("PROMPT", "after info"))));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&scan), ["a title", "muxer", "after info"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn unknown_size_seek_head_terminates_so_later_tags_are_read() {
+        // SeekHead が unknown-size（中身は空）。次の Tags で終端する。
+        let mut segment = unknown_size_element(&ID_SEEK_HEAD, &[]);
+        segment.extend_from_slice(&tags(&tag(&simple_tag("PROMPT", "after seek head"))));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&scan), ["after seek head"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn a_truncated_top_level_walk_before_the_segment_is_reported_incomplete() {
+        // EBML ヘッダの直後が読めないバイト列。
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        let scan = scan(&file).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn a_truncated_segment_header_is_reported_incomplete() {
+        // EBML ヘッダ＋Segment の ID だけ（サイズ欄が無い）。
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&ID_SEGMENT);
+        let scan = scan(&file).expect("matroska");
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn a_segment_size_beyond_the_file_is_reported_incomplete() {
+        // Segment の宣言サイズが実ファイル長を超える（切り詰め）。
+        let segment_payload = tags(&tag(&simple_tag("PROMPT", "a prompt")));
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&ID_SEGMENT);
+        file.extend_from_slice(&vint(segment_payload.len() + 1000, None));
+        file.extend_from_slice(&segment_payload);
+        let scan = scan(&file).expect("matroska");
+        assert_eq!(bodies(&scan), ["a prompt"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     // ---- バイト走査フォールバック ----

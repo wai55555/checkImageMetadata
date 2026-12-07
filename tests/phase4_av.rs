@@ -301,6 +301,29 @@ fn cli_reports_an_incomplete_opus_scan() {
 }
 
 #[test]
+fn cli_reports_an_incomplete_scan_for_a_non_conforming_v24_tag() {
+    // 2.4 タグだがフレームサイズが通常バイナリ（128 バイト以上のフレームで差が出る）。
+    let long = "n".repeat(200);
+    let mut payload = vec![3u8];
+    payload.extend_from_slice(long.as_bytes());
+    let mut frame = b"TIT2".to_vec();
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&payload);
+    let fixture = TempFixture::new("mp3", &{
+        let mut file = id3_tag(4, &frame);
+        file.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        file
+    });
+    let (stdout, _) = run_cli(&fixture.path);
+    assert!(stdout.contains(&long), "{stdout}");
+    assert!(
+        stdout.ends_with("(Scan incomplete: structure-unresolved)\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn cli_reports_no_metadata_for_a_raw_mp3() {
     let fixture = TempFixture::new("mp3", &raw_mp3());
     let (stdout, _) = run_cli(&fixture.path);
