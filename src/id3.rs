@@ -1,0 +1,1158 @@
+//! ID3v2 のフレーム走査（仕様書 §6.4.4）。
+//!
+//! 対象は 2.4 / 2.3 / 2.2。タグヘッダのサイズは全版 synchsafe、フレームサイズは
+//! 2.2 が3バイト通常バイナリ、2.3 が4バイト通常バイナリ、2.4 が4バイト synchsafe。
+//! 2.4 でフレーム ID が妥当でなくなった場合は、非準拠タガーの通常バイナリ書きを
+//! 疑ってタグ全体を読み直す復旧経路を1回だけ試す。
+//!
+//! MP3 本体はタグを読むだけで、音声フレームには触れない。WAV / AIFF の
+//! `id3 `／`ID3 ` チャンクからも同じ [`scan`] を呼べる。
+
+use std::borrow::Cow;
+use std::io::Read;
+
+use flate2::read::ZlibDecoder;
+
+use crate::av_keys;
+use crate::extract::ScanIncompleteReason;
+use crate::record::{DetailTokens, RecordView, Source};
+
+/// メタデータブロック1個の上限（タグ全体）。§6.4.0。
+pub(crate) const MAX_TAG_BYTES: usize = 64 * 1024 * 1024;
+/// 単一タグ値の上限（解凍後の値もここに収める）。§6.4.0。
+pub(crate) const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+/// ブロックあたりのタグ件数上限。§6.4.0。
+pub(crate) const MAX_FRAMES: usize = 4096;
+
+const HEADER_LEN: usize = 10;
+const FOOTER_MAGIC: &[u8; 3] = b"3DI";
+
+/// ID3v2 の走査結果。
+pub struct Id3Scan {
+    pub records: Vec<RecordView<'static>>,
+    pub incomplete: Option<ScanIncompleteReason>,
+}
+
+/// `ID3` で始まるタグの総バイト長（10バイトヘッダとフッタを含む）。
+///
+/// サイズ欄はヘッダを含まずフッタを含むため、総長は `10 + size`。
+/// サイズ欄が不正（synchsafe でない）場合は None。
+pub fn tag_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < HEADER_LEN || &bytes[0..3] != b"ID3" {
+        return None;
+    }
+    let size = synchsafe(&bytes[6..10])?;
+    // サイズはヘッダを含まず、フッタ（ある場合）を含む。
+    HEADER_LEN.checked_add(size)
+}
+
+/// `ID3` で始まるか（サイズ欄の妥当性は問わない）。
+pub fn starts_with_tag(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && &bytes[0..3] == b"ID3"
+}
+
+/// MP3 のフレーム同期（先頭 0xFF＋次バイトの上位3ビットが全て 1）とヘッダの
+/// 妥当性から MP3 と判定できるか（仕様書 §6.4.6）。
+pub fn looks_like_mpeg_audio(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(..4) else {
+        return false;
+    };
+    if header[0] != 0xFF || header[1] & 0xE0 != 0xE0 {
+        return false;
+    }
+    let version = (header[1] >> 3) & 0x03;
+    let layer = (header[1] >> 1) & 0x03;
+    let bitrate = header[2] >> 4;
+    let sampling_rate = (header[2] >> 2) & 0x03;
+    // version 01 と layer 00 は予約、bitrate 0000／1111 と sampling rate 11 も不正。
+    version != 0x01 && layer != 0x00 && bitrate != 0x00 && bitrate != 0x0F && sampling_rate != 0x03
+}
+
+/// `ID3` で始まるタグを走査する。`bytes` はタグの先頭から（末尾はタグ内でよい）。
+///
+/// WAV / AIFF の `id3 `／`ID3 ` チャンクの中身もこの関数へ渡せる。
+pub fn scan(bytes: &[u8]) -> Id3Scan {
+    let mut out = Id3Scan {
+        records: Vec::new(),
+        incomplete: None,
+    };
+    let Some(total_len) = tag_len(bytes) else {
+        out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+        return out;
+    };
+    let declared_size = total_len.saturating_sub(HEADER_LEN);
+    if declared_size > MAX_TAG_BYTES {
+        out.incomplete = Some(ScanIncompleteReason::LimitReached);
+        return out;
+    }
+    let tag_end = HEADER_LEN.saturating_add(declared_size).min(bytes.len());
+    if HEADER_LEN.saturating_add(declared_size) > bytes.len() {
+        // タグが入力の末尾を超えている。読める範囲だけ読む。
+        out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+    }
+    let mut payload_end = tag_end;
+    // 2.4 のフッタはタグ範囲の計算にだけ使い、フレーム列からは外す。
+    if bytes[3] == 4
+        && bytes[5] & 0x10 != 0
+        && tag_end >= HEADER_LEN + 10
+        && &bytes[tag_end - 10..tag_end - 7] == FOOTER_MAGIC
+    {
+        payload_end = tag_end - 10;
+    }
+    scan_tag(&bytes[HEADER_LEN..payload_end], bytes[3], bytes[5], &mut out);
+    out
+}
+
+/// MP3 ファイルのメタデータを走査する（先頭のタグと末尾フッタ配置のタグ）。
+///
+/// 音声フレームには触れない。
+pub fn scan_mp3(bytes: &[u8]) -> Id3Scan {
+    let mut out = Id3Scan {
+        records: Vec::new(),
+        incomplete: None,
+    };
+    if starts_with_tag(bytes) {
+        let tag = scan(bytes);
+        out.records.extend(tag.records);
+        if let Some(reason) = tag.incomplete {
+            out.incomplete = Some(reason);
+        }
+    }
+    // 末尾のフッタ（`3DI`）を見た場合だけ、直前のタグをもう1つ読む。
+    // 求めた開始位置が先頭タグの範囲内なら、同じタグを二重に読まない。
+    if let Some(start) = tail_tag_start(bytes) {
+        let leading_end = tag_len(bytes).unwrap_or(0);
+        if start >= leading_end {
+            let tag = scan(&bytes[start..]);
+            out.records.extend(tag.records);
+            if tag.incomplete.is_some() && out.incomplete.is_none() {
+                out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+            }
+        }
+    }
+    out
+}
+
+/// ファイル末尾のフッタ（`3DI`）からタグの先頭位置を求める。
+fn tail_tag_start(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.len();
+    let footer = bytes.get(len.checked_sub(HEADER_LEN)?..)?;
+    if &footer[0..3] != FOOTER_MAGIC {
+        return None;
+    }
+    let size = synchsafe(&footer[6..10])?;
+    // サイズはヘッダを含まず、フッタを含む。
+    let start = len.checked_sub(HEADER_LEN.checked_add(size)?)?;
+    (bytes.get(start..start.checked_add(3)?)? == b"ID3").then_some(start)
+}
+
+fn synchsafe(bytes: &[u8]) -> Option<usize> {
+    let mut value = 0usize;
+    for byte in bytes {
+        if byte & 0x80 != 0 {
+            return None;
+        }
+        value = (value << 7) | usize::from(*byte);
+    }
+    Some(value)
+}
+
+fn scan_tag(payload: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
+    // 2.2 のタグヘッダ圧縮フラグ（bit 6）は圧縮方式が未定義のため読まない。
+    if major == 2 && flags & 0x40 != 0 {
+        out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+        return;
+    }
+
+    // 2.2 / 2.3 の非同期化はタグ全体、2.4 はフレーム単位で戻す。
+    let whole = flags & 0x80 != 0 && major < 4;
+    let owned;
+    let payload: &[u8] = if whole {
+        owned = remove_unsynchronisation(payload);
+        &owned
+    } else {
+        payload
+    };
+
+    let mut cursor = 0usize;
+    if flags & 0x40 != 0 {
+        // 拡張ヘッダ。2.3 は「サイズ4バイト＋宣言サイズ（サイズ欄を含まない）」、
+        // 2.4 は「宣言サイズ（synchsafe。ヘッダ全体を含む）」。
+        match major {
+            3 => {
+                let Some(size_bytes) = payload.get(0..4) else {
+                    out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+                    return;
+                };
+                let size = u32::from_be_bytes(size_bytes.try_into().expect("4 bytes")) as usize;
+                cursor = 4usize.saturating_add(size);
+            }
+            4 => {
+                let Some(size) = payload.get(0..4).and_then(synchsafe) else {
+                    out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+                    return;
+                };
+                cursor = size;
+            }
+            _ => {}
+        }
+        if cursor > payload.len() {
+            out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+            return;
+        }
+    }
+
+    let tag_unsynchronised = flags & 0x80 != 0;
+    let mut records = Vec::new();
+    let first = walk_frames(
+        payload,
+        cursor,
+        major,
+        tag_unsynchronised,
+        false,
+        &mut records,
+    );
+    // 2.4 でフレーム ID が妥当でなくなった場合は、通常バイナリ書きのタグを疑って
+    // タグ全体を読み直す（1回だけ）。読み直しで実際に多くのフレームが取れたときだけ
+    // 採用する。
+    if major == 4 && first == Err(ScanIncompleteReason::StructureUnresolved) {
+        let mut retry = Vec::new();
+        let retried = walk_frames(
+            payload,
+            cursor,
+            major,
+            tag_unsynchronised,
+            true,
+            &mut retry,
+        );
+        if retried.is_ok() && retry.len() > records.len() {
+            // 復旧経路（読み直し）で回収したため、未完として返す（§6.4.6）。
+            out.records.extend(retry);
+            out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+            return;
+        }
+    }
+    out.records.extend(records);
+    if let Err(reason) = first {
+        out.incomplete = Some(reason);
+    }
+}
+
+/// フレーム列を歩く。`plain_sizes` は 2.4 でフレームサイズを通常バイナリとして読む。
+fn walk_frames(
+    payload: &[u8],
+    mut cursor: usize,
+    major: u8,
+    tag_unsynchronised: bool,
+    plain_sizes: bool,
+    records: &mut Vec<RecordView<'static>>,
+) -> Result<(), ScanIncompleteReason> {
+    while cursor < payload.len() {
+        if records.len() >= MAX_FRAMES {
+            return Err(ScanIncompleteReason::LimitReached);
+        }
+        // パディング（全 0）はタグの終端。
+        if payload[cursor] == 0 {
+            return Ok(());
+        }
+        let Some(frame) = read_frame(payload, cursor, major, plain_sizes) else {
+            return Err(ScanIncompleteReason::StructureUnresolved);
+        };
+        cursor = frame.end;
+        for record in frame_records(&frame, major, tag_unsynchronised) {
+            records.push(record);
+        }
+    }
+    Ok(())
+}
+
+/// 0xFF 0x00 の詰め込みを 0xFF へ戻す。
+fn remove_unsynchronisation(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        output.push(bytes[index]);
+        if bytes[index] == 0xFF && bytes.get(index + 1) == Some(&0x00) {
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    output
+}
+
+/// zlib 圧縮されたフレーム本文を解凍する。上限を超える／失敗した場合は None。
+fn inflate_frame(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(data).take(limit as u64 + 1);
+    let mut output = Vec::new();
+    decoder.read_to_end(&mut output).ok()?;
+    (output.len() <= limit).then_some(output)
+}
+
+struct Frame {
+    id: [u8; 4],
+    /// 格納されている本文（フレームヘッダの追加フィールドを含む）。
+    data: Vec<u8>,
+    format_flags: u8,
+    end: usize,
+}
+
+fn read_frame(payload: &[u8], cursor: usize, major: u8, plain_sizes: bool) -> Option<Frame> {
+    let (id_len, size_len) = if major == 2 { (3, 3) } else { (4, 4) };
+    let id_bytes = payload.get(cursor..cursor.checked_add(id_len)?)?;
+    if !id_bytes.iter().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut id = [b' '; 4];
+    id[..id_len].copy_from_slice(id_bytes);
+    let size_start = cursor.checked_add(id_len)?;
+    let size_bytes = payload.get(size_start..size_start.checked_add(size_len)?)?;
+    let size = if major == 2 {
+        size_bytes
+            .iter()
+            .fold(0usize, |value, byte| (value << 8) | usize::from(*byte))
+    } else if major == 3 || plain_sizes {
+        u32::from_be_bytes(size_bytes.try_into().ok()?) as usize
+    } else {
+        synchsafe(size_bytes)?
+    };
+    let format_flags = if major == 2 {
+        0u8
+    } else {
+        let flags_start = size_start.checked_add(size_len)?;
+        *payload.get(flags_start.checked_add(1)?)?
+    };
+    let data_start = size_start
+        .checked_add(size_len)?
+        .checked_add(if major == 2 { 0 } else { 2 })?;
+    let data_end = data_start.checked_add(size)?;
+    Some(Frame {
+        id,
+        data: payload.get(data_start..data_end)?.to_vec(),
+        format_flags,
+        end: data_end,
+    })
+}
+
+/// 2.2 の3文字 ID を 2.3 以降の4文字 ID へ対応させる（仕様書 §6.4.4 の表）。
+fn normalized_id(id: [u8; 4]) -> [u8; 4] {
+    match &id {
+        b"TT2 " => *b"TIT2",
+        b"TP1 " => *b"TPE1",
+        b"TP2 " => *b"TPE2",
+        b"TAL " => *b"TALB",
+        b"TCO " => *b"TCON",
+        b"TCM " => *b"TCOM",
+        b"TCR " => *b"TCOP",
+        b"TYE " => *b"TDRC",
+        b"TPB " => *b"TPUB",
+        b"TSS " => *b"TSSE",
+        b"TEN " => *b"TENC",
+        b"COM " => *b"COMM",
+        b"ULT " => *b"USLT",
+        b"TXX " => *b"TXXX",
+        b"WXX " => *b"WXXX",
+        b"PIC " => *b"APIC",
+        _ => id,
+    }
+}
+
+/// フレーム ID を登録表の正規キーへ対応させる。
+fn canonical_key(id: &[u8; 4]) -> Option<&'static str> {
+    match id {
+        b"TIT2" => Some("title"),
+        b"TPE1" => Some("artist"),
+        b"TPE2" => Some("album_artist"),
+        b"TALB" => Some("album"),
+        b"TCON" => Some("genre"),
+        b"TCOM" => Some("composer"),
+        b"TCOP" => Some("copyright"),
+        b"TDRC" => Some("date"),
+        b"TPUB" => Some("publisher"),
+        b"TSSE" => Some("encoder"),
+        b"TENC" => Some("encoded_by"),
+        b"COMM" => Some("comment"),
+        b"USLT" => Some("lyrics"),
+        _ => None,
+    }
+}
+
+fn frame_keyword(id: [u8; 4]) -> String {
+    let end = id.iter().position(|byte| *byte == b' ').unwrap_or(4);
+    String::from_utf8_lossy(&id[..end]).into_owned()
+}
+
+fn frame_label(id: [u8; 4]) -> String {
+    canonical_key(&id)
+        .and_then(av_keys::lookup)
+        .map_or_else(|| "ID3v2 Frame".to_owned(), |entry| entry.label.to_owned())
+}
+
+/// 1フレーム分のレコード（2.4 の複数値は値ごとに別レコード）。
+fn frame_records(frame: &Frame, major: u8, tag_unsynchronised: bool) -> Vec<RecordView<'static>> {
+    let id = normalized_id(frame.id);
+    let keyword = frame_keyword(frame.id);
+    let mut tokens = DetailTokens::new();
+
+    // 暗号化フレームは存在のみ（本文は復号できない）。
+    let encrypted = match major {
+        3 => frame.format_flags & 0x40 != 0,
+        4 => frame.format_flags & 0x04 != 0,
+        _ => false,
+    };
+    if encrypted {
+        tokens.push_number("bytes", frame.data.len() as u64);
+        return vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)];
+    }
+    let compressed = match major {
+        3 => frame.format_flags & 0x80 != 0,
+        4 => frame.format_flags & 0x08 != 0,
+        _ => false,
+    };
+    // 2.4 のフレーム単位非同期化は、追加フィールドを含むフレームデータ全体に
+    // かかっている。1 バイトの追加フィールドを 0xFF 0x00 の挿入前に読むとずれるため、
+    // 先に非同期化を戻してから追加フィールドを読み飛ばす。
+    let stored = if major == 4 && tag_unsynchronised {
+        remove_unsynchronisation(&frame.data)
+    } else {
+        frame.data.clone()
+    };
+    // 追加フィールドの並びは版で異なる（§6.4.4）。grouping の 1 バイトは種類を
+    // 問わず読み飛ばす。
+    let mut data = match major {
+        3 => skip_v23_fields(&stored, frame.format_flags, &mut tokens),
+        4 => skip_v24_fields(&stored, frame.format_flags, &mut tokens),
+        _ => stored,
+    };
+    if compressed {
+        let limit = MAX_VALUE_BYTES;
+        let Some(inflated) = inflate_frame(&data, limit) else {
+            tokens.push_number("bytes", data.len() as u64);
+            tokens.push_token("compressed");
+            return vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)];
+        };
+        data = inflated;
+    }
+
+    let decoded = decode_body(id, &data, major);
+    let mut all = DetailTokens::new();
+    all.extend(tokens);
+    if let Some(extra) = decoded.tokens {
+        all.extend(extra);
+    }
+    let keyword = decoded.keyword.unwrap_or(keyword);
+    decoded
+        .bodies
+        .into_iter()
+        .map(|body| record_for_owned(decoded.label.clone(), keyword.clone(), body, all.clone()))
+        .collect()
+}
+
+/// 復号した1フレーム分。
+struct Decoded {
+    label: String,
+    /// 本文。2.4 の複数値は値ごとに 1 要素。
+    bodies: Vec<String>,
+    /// フレーム ID ではなくキー名を持つフレーム（TXXX / WXXX）のキー。
+    keyword: Option<String>,
+    tokens: Option<DetailTokens>,
+}
+
+fn decode_body(id: [u8; 4], data: &[u8], major: u8) -> Decoded {
+    let binary = |tokens: DetailTokens| Decoded {
+        label: "ID3v2 Frame".to_owned(),
+        bodies: vec![String::new()],
+        keyword: None,
+        tokens: Some(tokens),
+    };
+    let Some(&encoding) = data.first() else {
+        let mut tokens = DetailTokens::new();
+        tokens.push_number("bytes", data.len() as u64);
+        return binary(tokens);
+    };
+    let rest = data.get(1..).unwrap_or_default();
+    match &id {
+        b"TXXX" => {
+            let (description, value) = split_nul(rest, encoding);
+            let description = decode_with(description, encoding);
+            let value = decode_with(value, encoding);
+            let label = av_keys::lookup(&description)
+                .map_or_else(|| description.clone(), |entry| entry.label.to_owned());
+            Decoded {
+                label,
+                bodies: split_values(&value),
+                keyword: Some(description),
+                tokens: None,
+            }
+        }
+        b"WXXX" => {
+            let (description, url) = split_nul(rest, encoding);
+            let description = decode_with(description, encoding);
+            Decoded {
+                label: if description.is_empty() {
+                    "ID3v2 WXXX".to_owned()
+                } else {
+                    description.clone()
+                },
+                bodies: vec![latin1(url)],
+                keyword: Some(description),
+                tokens: None,
+            }
+        }
+        b"COMM" | b"USLT" => {
+            let language = rest.get(0..3).map(latin1).unwrap_or_default();
+            let body_start = rest.get(3..).unwrap_or_default();
+            let (description, value) = split_nul(body_start, encoding);
+            let description = decode_with(description, encoding);
+            let value = decode_with(value, encoding);
+            let mut tokens = DetailTokens::new();
+            if &language != "XXX" && !language.is_empty() {
+                tokens.push_value("language", &language);
+            }
+            if !description.is_empty() {
+                tokens.push_value("desc", &description);
+            }
+            Decoded {
+                label: if &id == b"COMM" {
+                    "Comment".to_owned()
+                } else {
+                    "Lyrics".to_owned()
+                },
+                bodies: vec![value],
+                keyword: None,
+                tokens: Some(tokens),
+            }
+        }
+        b"PRIV" => {
+            let (owner, _) = split_nul(data, 0);
+            let mut tokens = DetailTokens::new();
+            tokens.push_value("owner", &latin1(owner));
+            tokens.push_number("bytes", data.len() as u64);
+            Decoded {
+                label: "ID3v2 PRIV".to_owned(),
+                bodies: vec![String::new()],
+                keyword: None,
+                tokens: Some(tokens),
+            }
+        }
+        b"APIC" | b"GEOB" => {
+            let mut tokens = DetailTokens::new();
+            tokens.push_number("bytes", data.len() as u64);
+            Decoded {
+                label: format!("ID3v2 {}", String::from_utf8_lossy(&id)),
+                bodies: vec![String::new()],
+                keyword: None,
+                tokens: Some(tokens),
+            }
+        }
+        _ if id[0] == b'T' => {
+            // テキストフレーム。先頭のエンコーディングバイトで復号する。
+            let body = decode_with(rest, encoding);
+            let bodies = if major == 4 {
+                // 2.4 の複数値（NUL 区切り）は値ごとに別レコードにする。
+                split_values(&body)
+            } else {
+                vec![body.trim_end_matches('\0').to_owned()]
+            };
+            Decoded {
+                label: frame_label(id),
+                bodies,
+                keyword: None,
+                tokens: None,
+            }
+        }
+        _ if id[0] == b'W' => {
+            // WXXX 以外の W 系は本文全体が Latin-1 の URL。
+            Decoded {
+                label: "ID3v2 URL".to_owned(),
+                bodies: vec![latin1(data)],
+                keyword: None,
+                tokens: None,
+            }
+        }
+        _ => {
+            let mut tokens = DetailTokens::new();
+            tokens.push_number("bytes", data.len() as u64);
+            binary(tokens)
+        }
+    }
+}
+
+/// NUL 区切りの複数値を分ける。空の値だけの場合は空文字1件を返す。
+fn split_values(body: &str) -> Vec<String> {
+    let values: Vec<String> = body
+        .split('\0')
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if values.is_empty() {
+        vec![String::new()]
+    } else {
+        values
+    }
+}
+
+fn record_for(
+    label: &str,
+    keyword: String,
+    body: String,
+    tokens: DetailTokens,
+) -> RecordView<'static> {
+    record_for_owned(label.to_owned(), keyword, body, tokens)
+}
+
+fn record_for_owned(
+    label: String,
+    keyword: String,
+    body: String,
+    tokens: DetailTokens,
+) -> RecordView<'static> {
+    RecordView {
+        source: Source::Id3,
+        label: Cow::Owned(label),
+        body: Cow::Owned(body),
+        keyword: Some(Cow::Owned(keyword)),
+        detail: tokens.finish(),
+    }
+}
+
+/// 2.3 の追加フィールドを読み飛ばす（解凍後サイズ→暗号化方式→グループ ID）。
+fn skip_v23_fields(data: &[u8], flags: u8, tokens: &mut DetailTokens) -> Vec<u8> {
+    let mut cursor = 0usize;
+    if flags & 0x80 != 0 {
+        if let Some(size) = data.get(0..4) {
+            let value = u32::from_be_bytes(size.try_into().expect("4 bytes")) as u64;
+            tokens.push_number("uncompressed-bytes", value);
+        }
+        cursor += 4;
+    }
+    if flags & 0x40 != 0 {
+        cursor += 1;
+    }
+    if flags & 0x20 != 0 {
+        cursor += 1;
+    }
+    data.get(cursor..).map(<[u8]>::to_vec).unwrap_or_default()
+}
+
+/// 2.4 の追加フィールドを読み飛ばす（グループ ID→暗号化方式→ Data Length Indicator）。
+fn skip_v24_fields(data: &[u8], flags: u8, tokens: &mut DetailTokens) -> Vec<u8> {
+    let mut cursor = 0usize;
+    if flags & 0x40 != 0 {
+        cursor += 1;
+    }
+    if flags & 0x04 != 0 {
+        cursor += 1;
+    }
+    if flags & 0x01 != 0 {
+        if let Some(size) = data.get(cursor..cursor + 4).and_then(synchsafe) {
+            tokens.push_number("uncompressed-bytes", size as u64);
+        }
+        cursor += 4;
+    }
+    data.get(cursor..).map(<[u8]>::to_vec).unwrap_or_default()
+}
+
+/// エンコーディング（0=Latin-1、1=UTF-16 BOM、2=UTF-16BE、3=UTF-8）で復号する。
+fn decode_with(bytes: &[u8], encoding: u8) -> String {
+    match encoding {
+        1 => {
+            if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+                utf16(rest, false)
+            } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+                utf16(rest, true)
+            } else {
+                utf16(bytes, true)
+            }
+        }
+        2 => utf16(bytes, true),
+        3 => String::from_utf8_lossy(bytes).into_owned(),
+        _ => latin1(bytes),
+    }
+}
+
+fn utf16(bytes: &[u8], big_endian: bool) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if big_endian {
+                u16::from_be_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_le_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    let mut output = String::with_capacity(units.len());
+    for character in char::decode_utf16(units) {
+        output.push(character.unwrap_or('\u{FFFD}'));
+    }
+    if bytes.len() % 2 == 1 {
+        // 末尾の余りバイトは捨てずに置換文字として残す（§6.4.0 の lossy 復号）。
+        output.push('\u{FFFD}');
+    }
+    output
+}
+
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| char::from(*byte)).collect()
+}
+
+/// NUL（エンコーディング依存の 1 or 2 バイト）で分割する。
+fn split_nul(data: &[u8], encoding: u8) -> (&[u8], &[u8]) {
+    if encoding == 1 || encoding == 2 {
+        let mut index = 0;
+        while index + 1 < data.len() {
+            if data[index] == 0 && data[index + 1] == 0 {
+                return (&data[..index], &data[index + 2..]);
+            }
+            index += 2;
+        }
+        return (data, &[]);
+    }
+    match data.iter().position(|byte| *byte == 0) {
+        Some(position) => (&data[..position], &data[position + 1..]),
+        None => (data, &[]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{looks_like_mpeg_audio, scan, scan_mp3, tag_len, Id3Scan};
+    use crate::extract::ScanIncompleteReason;
+    use crate::record::Source;
+    use std::io::Write;
+
+    fn synchsafe(value: usize) -> [u8; 4] {
+        [
+            ((value >> 21) & 0x7F) as u8,
+            ((value >> 14) & 0x7F) as u8,
+            ((value >> 7) & 0x7F) as u8,
+            (value & 0x7F) as u8,
+        ]
+    }
+
+    fn tag(major: u8, flags: u8, frames: &[u8]) -> Vec<u8> {
+        let mut out = b"ID3".to_vec();
+        out.push(major);
+        out.push(0);
+        out.push(flags);
+        out.extend_from_slice(&synchsafe(frames.len()));
+        out.extend_from_slice(frames);
+        out
+    }
+
+    fn frame_v23(id: &[u8; 4], flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&[0, flags]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn frame_v24(id: &[u8; 4], flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&synchsafe(payload.len()));
+        out.extend_from_slice(&[0, flags]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn text(encoding: u8, value: &[u8]) -> Vec<u8> {
+        let mut payload = vec![encoding];
+        payload.extend_from_slice(value);
+        payload
+    }
+
+    fn bodies(scan: &Id3Scan) -> Vec<&str> {
+        scan.records.iter().map(|record| record.body.as_ref()).collect()
+    }
+
+    #[test]
+    fn reads_text_frames_and_txxx_of_a_v23_tag() {
+        let frames = [
+            frame_v23(b"TIT2", 0, &text(3, b"a title")),
+            frame_v23(b"TXXX", 0, &{
+                let mut payload = vec![3u8];
+                payload.extend_from_slice(b"prompt");
+                payload.push(0);
+                payload.extend_from_slice(b"a cat");
+                payload
+            }),
+        ]
+        .concat();
+        let scan = scan(&tag(3, 0, &frames));
+        assert_eq!(bodies(&scan), ["a title", "a cat"]);
+        assert_eq!(scan.records[0].label, "Title");
+        assert_eq!(scan.records[0].keyword.as_deref(), Some("TIT2"));
+        assert_eq!(scan.records[1].label, "prompt");
+        assert_eq!(scan.records[1].keyword.as_deref(), Some("prompt"));
+        assert!(scan.records.iter().all(|record| record.source == Source::Id3));
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn v24_uses_synchsafe_frame_sizes() {
+        // 130 バイトの本文。通常バイナリで読むと 2 バイトずれる。
+        let long = "あ".repeat(65);
+        let frames = [
+            frame_v24(b"TIT2", 0, &text(3, long.as_bytes())),
+            frame_v24(b"TPE1", 0, &text(3, b"someone")),
+        ]
+        .concat();
+        let scan = scan(&tag(4, 0, &frames));
+        assert_eq!(scan.records.len(), 2);
+        assert_eq!(scan.records[0].body, long);
+        assert_eq!(scan.records[1].body, "someone");
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn v23_uses_plain_frame_sizes() {
+        let long = "b".repeat(300);
+        let frames = [
+            frame_v23(b"TIT2", 0, &text(0, long.as_bytes())),
+            frame_v23(b"TPE1", 0, &text(0, b"someone")),
+        ]
+        .concat();
+        let scan = scan(&tag(3, 0, &frames));
+        assert_eq!(scan.records.len(), 2);
+        assert_eq!(scan.records[0].body, long);
+        assert_eq!(scan.records[1].body, "someone");
+    }
+
+    #[test]
+    fn reads_utf16_text_with_a_bom() {
+        let mut payload = vec![1u8, 0xFF, 0xFE];
+        for unit in "日本".encode_utf16() {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        let scan = scan(&tag(3, 0, &frame_v23(b"TIT2", 0, &payload)));
+        assert_eq!(bodies(&scan), ["日本"]);
+    }
+
+    #[test]
+    fn comment_frames_carry_language_and_description_in_detail() {
+        let mut payload = vec![3u8];
+        payload.extend_from_slice(b"eng");
+        payload.extend_from_slice(b"a descriptor");
+        payload.push(0);
+        payload.extend_from_slice(b"the comment");
+        let scan = scan(&tag(3, 0, &frame_v23(b"COMM", 0, &payload)));
+        assert_eq!(bodies(&scan), ["the comment"]);
+        assert_eq!(
+            scan.records[0].detail.as_deref(),
+            Some("language=eng;desc=a descriptor")
+        );
+    }
+
+    #[test]
+    fn binary_frames_report_presence_and_length() {
+        let scan = scan(&tag(3, 0, &frame_v23(b"APIC", 0, &[0u8; 30])));
+        assert_eq!(bodies(&scan), [""]);
+        assert_eq!(scan.records[0].detail.as_deref(), Some("bytes=30"));
+    }
+
+    #[test]
+    fn v22_frames_use_three_byte_ids_and_sizes() {
+        let mut frame = b"TT2".to_vec();
+        let payload = text(0, b"old title");
+        frame.extend_from_slice(&[
+            ((payload.len() >> 16) & 0xFF) as u8,
+            ((payload.len() >> 8) & 0xFF) as u8,
+            (payload.len() & 0xFF) as u8,
+        ]);
+        frame.extend_from_slice(&payload);
+        let scan = scan(&tag(2, 0, &frame));
+        assert_eq!(bodies(&scan), ["old title"]);
+        assert_eq!(scan.records[0].keyword.as_deref(), Some("TT2"));
+        assert_eq!(scan.records[0].label, "Title");
+    }
+
+    #[test]
+    fn v22_compressed_tag_is_not_read() {
+        let scan = scan(&tag(2, 0x40, &[]));
+        assert!(scan.records.is_empty());
+        assert!(scan.incomplete.is_some());
+    }
+
+    #[test]
+    fn tag_len_rejects_a_broken_synchsafe_size() {
+        assert_eq!(tag_len(b"ID3\x03\x00\x00\x00\x00\x00\x10"), Some(26));
+        assert_eq!(tag_len(b"ID3\x03\x00\x00\x80\x00\x00\x00"), None);
+        assert_eq!(tag_len(b"ID3"), None);
+        assert_eq!(tag_len(b"OggS"), None);
+    }
+
+    #[test]
+    fn v24_multiple_values_become_separate_records() {
+        let mut payload = vec![3u8];
+        payload.extend_from_slice(b"first\0second\0third");
+        let frames = frame_v24(b"TPE1", 0, &payload);
+        let scan = scan(&tag(4, 0, &frames));
+        assert_eq!(bodies(&scan), ["first", "second", "third"]);
+        assert_eq!(scan.records.len(), 3);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn v23_text_values_are_not_split_on_nul() {
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(b"one\0two");
+        let frames = frame_v23(b"TPE1", 0, &payload);
+        let scan = scan(&tag(3, 0, &frames));
+        // 2.3 は複数値の規則が無いため 1 レコード（末尾の NUL だけ落とす）。
+        assert_eq!(scan.records.len(), 1);
+    }
+
+    #[test]
+    fn v24_non_conforming_plain_frame_sizes_are_retried() {
+        // 2.4 タグだがフレームサイズを通常バイナリで書いている。128 バイト以上の
+        // フレームでないと synchsafe と通常バイナリの差が出ない。
+        let long = "n".repeat(200);
+        let mut frame = b"TIT2".to_vec();
+        let payload = text(3, long.as_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&payload);
+        let scan = scan(&tag(4, 0, &frame));
+        assert_eq!(bodies(&scan), [long.as_str()]);
+        // 読み直し（復旧経路）で回収したため未完。
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn compressed_frame_is_inflated_before_decoding() {
+        // 2.3 の圧縮フレーム（解凍後サイズ4バイト＋zlib）。
+        let payload = text(3, b"compressed prompt");
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut frame_payload = (payload.len() as u32).to_be_bytes().to_vec();
+        frame_payload.extend_from_slice(&compressed);
+        let frame = frame_v23(b"TIT2", 0x80, &frame_payload);
+        let scan = scan(&tag(3, 0, &frame));
+        assert_eq!(bodies(&scan), ["compressed prompt"]);
+        assert_eq!(scan.records[0].detail.as_deref(), Some("uncompressed-bytes=18"));
+    }
+
+    #[test]
+    fn broken_compressed_frame_keeps_a_presence_record() {
+        let mut frame_payload = (64u32).to_be_bytes().to_vec();
+        frame_payload.extend_from_slice(b"not zlib at all");
+        let frame = frame_v23(b"TIT2", 0x80, &frame_payload);
+        let scan = scan(&tag(3, 0, &frame));
+        assert_eq!(bodies(&scan), [""]);
+        let detail = scan.records[0].detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("compressed"), "{detail}");
+    }
+
+    #[test]
+    fn grouping_byte_is_skipped_before_the_body() {
+        // 2.3 の grouping フラグ（0x20）: 先頭 1 バイトがグループ ID。
+        let mut frame_payload = vec![0x42u8];
+        frame_payload.extend_from_slice(&text(3, b"grouped title"));
+        let frame = frame_v23(b"TIT2", 0x20, &frame_payload);
+        let scan = scan(&tag(3, 0, &frame));
+        assert_eq!(bodies(&scan), ["grouped title"]);
+    }
+
+    #[test]
+    fn v24_grouping_and_dli_fields_are_skipped() {
+        // 2.4 の grouping（0x40）＋ DLI（0x01）。
+        let payload = text(3, b"v24 grouped");
+        let mut frame_payload = vec![0x07u8];
+        frame_payload.extend_from_slice(&synchsafe(payload.len()));
+        frame_payload.extend_from_slice(&payload);
+        let frame = frame_v24(b"TIT2", 0x41, &frame_payload);
+        let scan = scan(&tag(4, 0, &frame));
+        assert_eq!(bodies(&scan), ["v24 grouped"]);
+        assert_eq!(scan.records[0].detail.as_deref(), Some("uncompressed-bytes=12"));
+    }
+
+    #[test]
+    fn encrypted_frame_reports_presence_only() {
+        let frame = frame_v23(b"TIT2", 0x40, b"ciphertext");
+        let scan = scan(&tag(3, 0, &frame));
+        assert_eq!(bodies(&scan), [""]);
+        assert_eq!(scan.records[0].detail.as_deref(), Some("bytes=10"));
+    }
+
+    #[test]
+    fn extended_headers_are_skipped_per_version() {
+        // 2.3: サイズ4バイト＋宣言サイズ（サイズ欄を含まない）。
+        let mut payload = 6u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(&[0u8; 6]);
+        let mut frames = payload;
+        frames.extend_from_slice(&frame_v23(b"TIT2", 0, &text(3, b"after extended")));
+        let v23_scan = scan(&tag(3, 0x40, &frames));
+        assert_eq!(bodies(&v23_scan), ["after extended"]);
+
+        // 2.4: 宣言サイズ（ヘッダ全体を含む synchsafe）。
+        let mut payload = synchsafe(6).to_vec();
+        payload.extend_from_slice(&[0u8; 2]);
+        let mut frames = payload;
+        frames.extend_from_slice(&frame_v24(b"TIT2", 0, &text(3, b"after v24 extended")));
+        let v24_scan = scan(&tag(4, 0x40, &frames));
+        assert_eq!(bodies(&v24_scan), ["after v24 extended"]);
+    }
+
+    #[test]
+    fn unsynchronisation_is_reversed_for_whole_tags_in_v23() {
+        // タグ全体の非同期化: 0xFF 0x00 を 0xFF に戻してからフレームを歩く。
+        // 格納は [0x00, 0xFF, 0x00]、戻すと [0x00, 0xFF]（Latin-1 の 0xFF）。
+        let mut frame = b"TIT2".to_vec();
+        frame.extend_from_slice(&2u32.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&[0x00, 0xFF, 0x00]);
+        let scan = scan(&tag(3, 0x80, &frame));
+        assert_eq!(bodies(&scan), ["\u{00FF}"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn wxxx_has_a_descriptor_but_other_w_frames_do_not() {
+        let mut wxxx = vec![3u8];
+        wxxx.extend_from_slice(b"homepage");
+        wxxx.push(0);
+        wxxx.extend_from_slice(b"https://example.invalid/");
+        let frames = [
+            frame_v23(b"WXXX", 0, &wxxx),
+            frame_v23(b"WOAR", 0, b"https://artist.invalid/"),
+        ]
+        .concat();
+        let scan = scan(&tag(3, 0, &frames));
+        assert_eq!(
+            bodies(&scan),
+            ["https://example.invalid/", "https://artist.invalid/"]
+        );
+        assert_eq!(scan.records[0].keyword.as_deref(), Some("homepage"));
+        assert_eq!(scan.records[1].label, "ID3v2 URL");
+    }
+
+    #[test]
+    fn priv_reports_the_owner() {
+        let mut payload = b"com.example.app".to_vec();
+        payload.push(0);
+        payload.extend_from_slice(&[1, 2, 3]);
+        let scan = scan(&tag(3, 0, &frame_v23(b"PRIV", 0, &payload)));
+        assert_eq!(bodies(&scan), [""]);
+        assert_eq!(
+            scan.records[0].detail.as_deref(),
+            Some("owner=com.example.app;bytes=19")
+        );
+    }
+
+    #[test]
+    fn tail_footer_tag_is_read_as_a_second_tag() {
+        // 先頭タグ（TIT2）＋音声風バイト列＋末尾タグ（TXXX prompt）。
+        let mut txxx = vec![3u8];
+        txxx.extend_from_slice(b"prompt");
+        txxx.push(0);
+        txxx.extend_from_slice(b"tail prompt");
+        let tail = {
+            let mut frames = frame_v24(b"TXXX", 0, &txxx);
+            let mut tag = b"ID3\x04\x00\x10".to_vec();
+            // サイズはフッタを含む（フレーム＋フッタ10バイト）。
+            let size = frames.len() + 10;
+            tag.extend_from_slice(&synchsafe(size));
+            tag.append(&mut frames);
+            let mut footer = b"3DI\x04\x00\x10".to_vec();
+            footer.extend_from_slice(&synchsafe(size));
+            tag.extend_from_slice(&footer);
+            tag
+        };
+        let mut file = tag(4, 0, &frame_v24(b"TIT2", 0, &text(3, b"head title")));
+        file.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00, 0x00]);
+        file.extend_from_slice(&tail);
+
+        let scan = scan_mp3(&file);
+        assert_eq!(bodies(&scan), ["head title", "tail prompt"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn a_single_footer_tag_is_not_read_twice() {
+        // 2.4 タグ 1 個だけ（フッタ付き）。先頭タグと末尾タグは同一なので二重に読まない。
+        let mut frames = frame_v24(b"TIT2", 0, &text(3, b"only tag"));
+        let mut tag_bytes = b"ID3\x04\x00\x10".to_vec();
+        let size = frames.len() + 10;
+        tag_bytes.extend_from_slice(&synchsafe(size));
+        tag_bytes.append(&mut frames);
+        let mut footer = b"3DI\x04\x00\x10".to_vec();
+        footer.extend_from_slice(&synchsafe(size));
+        tag_bytes.extend_from_slice(&footer);
+
+        let scan = scan_mp3(&tag_bytes);
+        assert_eq!(bodies(&scan), ["only tag"]);
+    }
+
+    #[test]
+    fn mp3_detection_requires_a_valid_frame_header() {
+        // MPEG-1 Layer III、128 kbps、44.1 kHz。
+        assert!(looks_like_mpeg_audio(&[0xFF, 0xFB, 0x90, 0x00]));
+        // layer 00 は予約。
+        assert!(!looks_like_mpeg_audio(&[0xFF, 0xF9, 0x90, 0x00]));
+        // bitrate index 0000 は不正。
+        assert!(!looks_like_mpeg_audio(&[0xFF, 0xFB, 0x00, 0x00]));
+        // フレーム同期が無い。
+        assert!(!looks_like_mpeg_audio(&[0x49, 0x44, 0x33, 0x04]));
+        assert!(!looks_like_mpeg_audio(&[0xFF]));
+    }
+
+    #[test]
+    fn scan_mp3_without_a_tag_returns_no_records() {
+        let file = [0xFF, 0xFB, 0x90, 0x00, 0x00, 0x01, 0x02];
+        let scan = scan_mp3(&file);
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn scan_mp3_with_a_broken_tag_size_is_incomplete() {
+        let mut file = b"ID3\x03\x00\x00\x80\x00\x00\x00".to_vec();
+        file.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        let scan = scan_mp3(&file);
+        assert!(scan.records.is_empty());
+        assert!(scan.incomplete.is_some());
+    }
+
+    #[test]
+    fn v24_frame_unsynchronisation_is_reversed_before_skipping_extra_fields() {
+        // タグ全体非同期化＋grouping。グループ ID が 0xFF で、格納時は 0xFF 0x00 に
+        // なっている。戻してから追加フィールドを読み飛ばす必要がある。
+        let mut frame = b"TIT2".to_vec();
+        frame.extend_from_slice(&synchsafe(5));
+        frame.extend_from_slice(&[0, 0x40]); // grouping
+        frame.extend_from_slice(&[0xFF, 0x00, 0x00, b'h', b'i']);
+        let scan = scan(&tag(4, 0x80, &frame));
+        assert_eq!(bodies(&scan), ["hi"]);
+    }
+
+    #[test]
+    fn a_trailing_odd_byte_of_utf16_text_is_kept_as_a_replacement() {
+        // エンコーディング 1（UTF-16 BOM）で本文が奇数の壊れたフレーム。
+        let payload = vec![0x01u8, 0xFE, 0xFF, 0x00, b'a', 0x7F];
+        let scan = scan(&tag(3, 0, &frame_v23(b"TIT2", 0, &payload)));
+        assert_eq!(bodies(&scan), ["a\u{FFFD}"]);
+    }
+
+    #[test]
+    fn tenc_uses_a_registered_label() {
+        let scan = scan(&tag(3, 0, &frame_v23(b"TENC", 0, &text(3, b"a person"))));
+        assert_eq!(bodies(&scan), ["a person"]);
+        assert_eq!(scan.records[0].label, "Encoded By");
+    }
+
+    #[test]
+    fn padding_ends_the_frame_walk() {
+        let mut frames = frame_v23(b"TIT2", 0, &text(3, b"a title"));
+        frames.extend_from_slice(&[0u8; 20]);
+        let scan = scan(&tag(3, 0, &frames));
+        assert_eq!(bodies(&scan), ["a title"]);
+        assert_eq!(scan.incomplete, None);
+    }
+}

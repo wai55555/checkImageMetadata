@@ -168,6 +168,16 @@ fn source_name(source: Source) -> &'static str {
         Source::PngUnproven => "png_unproven",
         Source::C2pa => "c2pa",
         Source::Trailing => "trailing",
+        Source::Mp4Meta => "mp4_meta",
+        Source::Mp4Legacy => "mp4_legacy",
+        Source::Mp4Xmp => "mp4_xmp",
+        Source::MatroskaTag => "matroska_tag",
+        Source::FlacComment => "flac_comment",
+        Source::OggComment => "ogg_comment",
+        Source::Id3 => "id3",
+        Source::RiffInfo => "riff_info",
+        Source::GifComment => "gif_comment",
+        Source::GifXmp => "gif_xmp",
     }
 }
 
