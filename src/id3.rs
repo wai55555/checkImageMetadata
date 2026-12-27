@@ -157,58 +157,37 @@ fn synchsafe(bytes: &[u8]) -> Option<usize> {
     Some(value)
 }
 
-fn scan_tag(payload: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
+fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
     // 2.2 のタグヘッダ圧縮フラグ（bit 6）は圧縮方式が未定義のため読まない。
     if major == 2 && flags & 0x40 != 0 {
         out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
         return;
     }
 
+    let tag_unsynchronised = flags & 0x80 != 0;
     // 2.2 / 2.3 の非同期化はタグ全体、2.4 はフレーム単位で戻す。
-    let whole = flags & 0x80 != 0 && major < 4;
-    let owned;
+    let whole = tag_unsynchronised && major < 4;
+    let decoded_storage;
     let payload: &[u8] = if whole {
-        owned = remove_unsynchronisation(payload);
-        &owned
+        decoded_storage = remove_unsynchronisation(raw);
+        &decoded_storage
     } else {
-        payload
+        raw
     };
 
-    let mut cursor = 0usize;
-    if flags & 0x40 != 0 {
-        // 拡張ヘッダ。2.3 は「サイズ4バイト＋宣言サイズ（サイズ欄を含まない）」、
-        // 2.4 は「宣言サイズ（synchsafe。ヘッダ全体を含む）」。
-        match major {
-            3 => {
-                let Some(size_bytes) = payload.get(0..4) else {
-                    out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
-                    return;
-                };
-                let size = u32::from_be_bytes(size_bytes.try_into().expect("4 bytes")) as usize;
-                cursor = 4usize.saturating_add(size);
-            }
-            4 => {
-                let Some(size) = payload.get(0..4).and_then(synchsafe) else {
-                    out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
-                    return;
-                };
-                cursor = size;
-            }
-            _ => {}
-        }
-        if cursor > payload.len() {
-            out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
-            return;
-        }
-    }
+    let Some(cursor) = frames_start(payload, major, flags) else {
+        out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+        return;
+    };
 
-    let tag_unsynchronised = flags & 0x80 != 0;
+    // 2.4 のフレーム単位非同期化は各フレームのデータで戻す。
+    let per_frame_unsync = major == 4 && tag_unsynchronised;
     let mut records = Vec::new();
     let first = walk_frames(
         payload,
         cursor,
         major,
-        tag_unsynchronised,
+        per_frame_unsync,
         false,
         &mut records,
     );
@@ -221,7 +200,7 @@ fn scan_tag(payload: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
             payload,
             cursor,
             major,
-            tag_unsynchronised,
+            per_frame_unsync,
             true,
             &mut retry,
         );
@@ -232,18 +211,65 @@ fn scan_tag(payload: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
             return;
         }
     }
+    // 2.2 / 2.3 のタグ全体非同期化で、フレームサイズが格納長（非同期化後）で
+    // 書かれたタグを再同期する（1回だけ）。タグ全体を戻した列では宣言サイズが
+    // 実際のフレーム長より長くなり、フレームの切れ目がずれる。格納バイト列のまま
+    // 宣言サイズで切り出し、フレームごとに非同期化を戻すと揃う。より多くのフレームが
+    // 取れたときだけ採用する。
+    if whole && first == Err(ScanIncompleteReason::StructureUnresolved) {
+        if let Some(stored_cursor) = frames_start(raw, major, flags) {
+            let mut retry = Vec::new();
+            let retried = walk_frames(raw, stored_cursor, major, true, false, &mut retry);
+            if retried.is_ok() && retry.len() > records.len() {
+                // 復旧経路（格納長での読み直し）で回収したため、未完として返す。
+                out.records.extend(retry);
+                out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+                return;
+            }
+        }
+    }
     out.records.extend(records);
     if let Err(reason) = first {
         out.incomplete = Some(reason);
     }
 }
 
-/// フレーム列を歩く。`plain_sizes` は 2.4 でフレームサイズを通常バイナリとして読む。
+/// フレーム列の開始位置（拡張ヘッダの読み飛ばし後）を返す。
+///
+/// 2.3 は「サイズ4バイト＋宣言サイズ（サイズ欄を含まない）」、
+/// 2.4 は「宣言サイズ（synchsafe。ヘッダ全体を含む）」。
+fn frames_start(buf: &[u8], major: u8, flags: u8) -> Option<usize> {
+    let mut cursor = 0usize;
+    if flags & 0x40 != 0 {
+        match major {
+            3 => {
+                let size_bytes = buf.get(0..4)?;
+                let size = u32::from_be_bytes(size_bytes.try_into().ok()?) as usize;
+                cursor = 4usize.saturating_add(size);
+            }
+            4 => {
+                let size = buf.get(0..4).and_then(synchsafe)?;
+                cursor = size;
+            }
+            _ => {}
+        }
+        if cursor > buf.len() {
+            return None;
+        }
+    }
+    Some(cursor)
+}
+
+/// フレーム列を歩く。
+///
+/// `unsync_frame` は各フレームのデータで非同期化を戻すか（2.4 のフレーム単位、
+/// および 2.2 / 2.3 の格納長再同期）。`plain_sizes` は 2.4 でフレームサイズを
+/// 通常バイナリとして読む。
 fn walk_frames(
     payload: &[u8],
     mut cursor: usize,
     major: u8,
-    tag_unsynchronised: bool,
+    unsync_frame: bool,
     plain_sizes: bool,
     records: &mut Vec<RecordView<'static>>,
 ) -> Result<(), ScanIncompleteReason> {
@@ -259,7 +285,7 @@ fn walk_frames(
             return Err(ScanIncompleteReason::StructureUnresolved);
         };
         cursor = frame.end;
-        for record in frame_records(&frame, major, tag_unsynchronised) {
+        for record in frame_records(&frame, major, unsync_frame) {
             records.push(record);
         }
     }
@@ -389,7 +415,7 @@ fn frame_label(id: [u8; 4]) -> String {
 }
 
 /// 1フレーム分のレコード（2.4 の複数値は値ごとに別レコード）。
-fn frame_records(frame: &Frame, major: u8, tag_unsynchronised: bool) -> Vec<RecordView<'static>> {
+fn frame_records(frame: &Frame, major: u8, unsync_frame: bool) -> Vec<RecordView<'static>> {
     let id = normalized_id(frame.id);
     let keyword = frame_keyword(frame.id);
     let mut tokens = DetailTokens::new();
@@ -412,7 +438,7 @@ fn frame_records(frame: &Frame, major: u8, tag_unsynchronised: bool) -> Vec<Reco
     // 2.4 のフレーム単位非同期化は、追加フィールドを含むフレームデータ全体に
     // かかっている。1 バイトの追加フィールドを 0xFF 0x00 の挿入前に読むとずれるため、
     // 先に非同期化を戻してから追加フィールドを読み飛ばす。
-    let stored = if major == 4 && tag_unsynchronised {
+    let stored = if unsync_frame {
         remove_unsynchronisation(&frame.data)
     } else {
         frame.data.clone()
@@ -763,6 +789,13 @@ mod tests {
         payload
     }
 
+    fn keywords(scan: &Id3Scan) -> Vec<Option<&str>> {
+        scan.records
+            .iter()
+            .map(|record| record.keyword.as_deref())
+            .collect()
+    }
+
     fn bodies(scan: &Id3Scan) -> Vec<&str> {
         scan.records.iter().map(|record| record.body.as_ref()).collect()
     }
@@ -1010,6 +1043,132 @@ mod tests {
         frame.extend_from_slice(&[0x00, 0xFF, 0x00]);
         let scan = scan(&tag(3, 0x80, &frame));
         assert_eq!(bodies(&scan), ["\u{00FF}"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    /// タグ全体非同期化のエンコード（0xFF の後ろに、0x00 または 0xE0 以上・タグ末尾が続く場合に 0x00 を挿す）。
+    fn encode_unsync(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (index, &byte) in data.iter().enumerate() {
+            out.push(byte);
+            if byte == 0xFF {
+                let next = data.get(index + 1).copied();
+                if next.map_or(true, |n| n == 0x00 || n >= 0xE0) {
+                    out.push(0x00);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v23_whole_tag_unsynchronisation_with_decoded_frame_sizes_reads_every_frame() {
+        // 仕様の手順: タグデータ全体を先に戻してからフレームを歩く。フレームサイズは
+        // 非同期化前（戻した後）の長さ。
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&frame_v23(b"TIT2", 0, &[0x00, 0xFF]));
+        raw.extend_from_slice(&frame_v23(b"TPE1", 0, &[0x00, 0xFF, 0xE0, b'A']));
+        raw.extend_from_slice(&frame_v23(b"TALB", 0, &[0x00, b'o', b'k']));
+        let scan = scan(&tag(3, 0x80, &encode_unsync(&raw)));
+        assert_eq!(bodies(&scan), ["\u{00FF}", "\u{00FF}\u{00E0}A", "ok"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn v23_stored_length_frame_sizes_are_resynchronised() {
+        // 非準拠タガー: フレームサイズが非同期化後（格納長）で書かれている。
+        // 2 フレーム目以降は 0xFF 0x00 の挿入で宣言サイズが実際の長さより長い。
+        let mut raw = Vec::new();
+        let first = encode_unsync(&[0x00, 0xFF]);
+        let second = encode_unsync(&[0x00, 0xFF, 0xE0, b'A']);
+        let third = encode_unsync(&[0x00, b'o', b'k']);
+        for (id, data) in [
+            (b"TIT2", &first),
+            (b"TPE1", &second),
+            (b"TALB", &third),
+        ] {
+            raw.extend_from_slice(id);
+            raw.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            raw.extend_from_slice(&[0, 0]);
+            raw.extend_from_slice(data);
+        }
+        let scan = scan(&tag(3, 0x80, &raw));
+        assert_eq!(bodies(&scan), ["\u{00FF}", "\u{00FF}\u{00E0}A", "ok"]);
+        assert_eq!(keywords(&scan), [Some("TIT2"), Some("TPE1"), Some("TALB")]);
+        // 格納長での読み直し（復旧経路）なので未完を立てる。
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v23_stored_length_single_frame_without_padding_is_resynchronised() {
+        let data = encode_unsync(&[0x00, 0xFF, 0xE0, b'B']);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"TIT2");
+        raw.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&data);
+        let scan = scan(&tag(3, 0x80, &raw));
+        assert_eq!(bodies(&scan), ["\u{00FF}\u{00E0}B"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v23_stored_length_frames_with_trailing_padding_are_resynchronised() {
+        // 1 フレーム目が 0xFF 0x00 の挿入を含み、後ろにパディングが続くケース。
+        // 2 フレーム目のヘッダ位置がずれるため、格納長での読み直しで揃う。
+        let first = encode_unsync(&[0x00, 0xFF]);
+        let second = encode_unsync(&[0x00, b'o', b'k']);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"TIT2");
+        raw.extend_from_slice(&(first.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&first);
+        raw.extend_from_slice(b"TALB");
+        raw.extend_from_slice(&(second.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&second);
+        raw.extend_from_slice(&[0u8; 8]);
+        let scan = scan(&tag(3, 0x80, &raw));
+        assert_eq!(bodies(&scan), ["\u{00FF}", "ok"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v22_stored_length_frames_are_resynchronised() {
+        // 2.2 もタグ全体非同期化＋格納長サイズの同じ再同期を受ける。
+        let data = encode_unsync(&[0x00, 0xFF]);
+        let mut raw = b"TT2".to_vec();
+        raw.extend_from_slice(&[
+            ((data.len() >> 16) & 0xFF) as u8,
+            ((data.len() >> 8) & 0xFF) as u8,
+            (data.len() & 0xFF) as u8,
+        ]);
+        raw.extend_from_slice(&data);
+        let scan = scan(&tag(2, 0x80, &raw));
+        assert_eq!(bodies(&scan), ["\u{00FF}"]);
+        assert_eq!(keywords(&scan), [Some("TT2")]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v23_without_the_unsynchronisation_flag_keeps_the_bytes_as_stored() {
+        // 非同期化フラグが無いタグでは 0xFF 0x00 を戻さない（本文のバイト列を変えない）。
+        let payload = [0x00u8, 0xFF, 0x00, 0xE0];
+        let frame = frame_v23(b"TIT2", 0, &payload);
+        let scan = scan(&tag(3, 0, &frame));
+        assert_eq!(bodies(&scan), ["\u{00FF}\u{0000}\u{00E0}"]);
         assert_eq!(scan.incomplete, None);
     }
 
