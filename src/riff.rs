@@ -342,9 +342,9 @@ impl Walker {
             if !self.tick() {
                 return;
             }
-            if emitted >= MAX_TAGS_PER_BLOCK {
-                self.mark(ScanIncompleteReason::LimitReached);
-                return;
+            // 末尾の全 0 パディングはタグではない。件数上限判定の前に読み飛ばす。
+            if payload[cursor..].iter().all(|byte| *byte == 0) {
+                break;
             }
             let Some(id) = read_chunk_id(payload, cursor) else {
                 self.mark(ScanIncompleteReason::StructureUnresolved);
@@ -360,6 +360,11 @@ impl Walker {
                 self.mark(ScanIncompleteReason::StructureUnresolved);
                 return;
             };
+            // 追加が上限を超える時点で打ち切る（ちょうど 4096 件で追加が無ければ完了）。
+            if emitted >= MAX_TAGS_PER_BLOCK {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
             emitted += 1;
             self.push_info_record(&id, value);
             // サブチャンクもワードアライメントされる。
@@ -931,6 +936,32 @@ mod tests {
         let scan = scan(&file).expect("riff");
         assert_eq!(scan.records.len(), 4096);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn info_tag_count_exactly_with_trailing_padding_completes() {
+        let mut payload = b"INFO".to_vec();
+        for _ in 0..4096 {
+            payload.extend_from_slice(&chunk(b"I000", b"v"));
+        }
+        payload.extend_from_slice(&[0u8; 2]);
+        let file = wav(&[chunk(b"LIST", &payload)]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn total_record_limit_exactly_completes() {
+        let mut payload = b"INFO".to_vec();
+        for _ in 0..4096 {
+            payload.extend_from_slice(&chunk(b"I000", b"v"));
+        }
+        let list = chunk(b"LIST", &payload);
+        let chunks: Vec<Vec<u8>> = (0..4).map(|_| list.clone()).collect();
+        let scan = scan(&wav(&chunks)).expect("riff");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
     }
 
     #[test]

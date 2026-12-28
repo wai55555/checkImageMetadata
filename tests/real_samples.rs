@@ -16,7 +16,22 @@ use std::path::PathBuf;
 
 const LAVF: &str = "Lavf63.1.102";
 const VIDEO_NODES: [&str; 3] = ["CreateVideo", "EmptyImage", "SaveVideo"];
+const VIDEO_IDS: [&str; 3] = ["1", "2", "3"];
 const AUDIO_NODES: [&str; 2] = ["EmptyAudio", "SaveAudioAdvanced"];
+const AUDIO_IDS: [&str; 2] = ["1", "3"];
+
+/// フィクスチャの来歴（サイズと CRC32）。SHA-256 は README の手動照合用。
+const FIXTURE_FILES: [(&str, usize, u32); 9] = [
+    ("golden_SaveAudioAdvanced_flac_00001.flac", 8944, 0x4afbf787),
+    ("golden_SaveAudioAdvanced_mp3_00001.mp3", 3082, 0x665ee2db),
+    ("golden_SaveAudioAdvanced_opus_00001.opus", 898, 0x711d5262),
+    ("golden_SaveVideo_mkv_00001_.mkv", 2166, 0x186396ba),
+    ("golden_SaveVideo_mov_00001_.mov", 2615, 0xf29ef5b4),
+    ("golden_SaveVideo_mp4_00001_.mp4", 2526, 0x16e15cc0),
+    ("golden_SaveVideo_webm_00001_.webm", 1410, 0x880fe748),
+    ("realsample_SaveAudioAdvanced_opus_00001.opus", 544, 0xe8b445f1),
+    ("realsample_SaveVideo_mp4_00001_.mp4", 2082, 0x59058885),
+];
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -107,10 +122,11 @@ impl Scanned {
 
 }
 
-fn assert_prompt_graph(body: &str, expected_classes: &[&str]) -> usize {
+fn assert_prompt_graph(body: &str, expected_classes: &[&str], expected_ids: &[&str]) {
     let value: serde_json::Value = serde_json::from_str(body).expect("prompt is valid JSON");
     let nodes = value.as_object().expect("prompt is an object");
     let mut classes: Vec<&str> = Vec::new();
+    let mut ids: Vec<&str> = nodes.keys().map(String::as_str).collect();
     for node in nodes.values() {
         let node = node.as_object().expect("prompt node is an object");
         classes.push(
@@ -128,7 +144,10 @@ fn assert_prompt_graph(body: &str, expected_classes: &[&str]) -> usize {
     let mut expected = expected_classes.to_vec();
     expected.sort_unstable();
     assert_eq!(classes, expected);
-    nodes.len()
+    ids.sort_unstable();
+    let mut expected_id_list = expected_ids.to_vec();
+    expected_id_list.sort_unstable();
+    assert_eq!(ids, expected_id_list);
 }
 
 fn assert_workflow_graph(body: &str, expected_classes: &[&str], expected_links: usize) {
@@ -137,6 +156,18 @@ fn assert_workflow_graph(body: &str, expected_classes: &[&str], expected_links: 
     for field in ["last_link_id", "last_node_id", "links", "nodes", "version"] {
         assert!(workflow.contains_key(field), "workflow has {field}");
     }
+    assert_eq!(
+        workflow.get("last_node_id").and_then(|value| value.as_u64()),
+        Some(3)
+    );
+    assert_eq!(
+        workflow.get("last_link_id").and_then(|value| value.as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        workflow.get("version").and_then(|value| value.as_f64()),
+        Some(0.4)
+    );
     let nodes = workflow
         .get("nodes")
         .and_then(|value| value.as_array())
@@ -176,7 +207,7 @@ fn golden_savevideo_mp4_real_sample_keeps_prompt_and_workflow() {
     let prompt = scan.assert_record(1, "prompt", "prompt", None);
     let encoder = scan.assert_record(2, "Encoder", "encoder", None);
     assert_workflow_graph(workflow, &VIDEO_NODES, 0);
-    assert_prompt_graph(prompt, &VIDEO_NODES);
+    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
     assert_eq!(role_of("encoder"), AvKeyRole::Ancillary);
@@ -195,7 +226,7 @@ fn golden_savevideo_mov_real_sample_keeps_prompt_and_workflow() {
     let prompt = scan.assert_record(1, "prompt", "prompt", None);
     let encoder = scan.assert_record(2, "Encoder", "encoder", None);
     assert_workflow_graph(workflow, &VIDEO_NODES, 0);
-    assert_prompt_graph(prompt, &VIDEO_NODES);
+    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
     assert_eq!(encoder, LAVF);
 }
 
@@ -210,7 +241,7 @@ fn realsample_savevideo_mp4_without_extra_pnginfo_has_prompt_only() {
     assert_eq!(scan.keywords_in_order(), ["prompt", "encoder"]);
     let prompt = scan.assert_record(0, "prompt", "prompt", None);
     let encoder = scan.assert_record(1, "Encoder", "encoder", None);
-    assert_prompt_graph(prompt, &VIDEO_NODES);
+    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
     assert_eq!(encoder, LAVF);
 }
 
@@ -251,7 +282,7 @@ fn assert_matroska_video_sample(name: &str, format: Format) {
         Some("origin=segment-info"),
     );
     assert_workflow_graph(workflow, &VIDEO_NODES, 0);
-    assert_prompt_graph(prompt, &VIDEO_NODES);
+    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
     assert_eq!(encoder, LAVF);
     assert_eq!(duration, "00:00:01.000000000");
     assert_eq!(muxing, LAVF);
@@ -283,7 +314,7 @@ fn golden_saveaudioadvanced_mp3_real_sample_keeps_txxx_prompt_and_workflow() {
     let prompt = scan.assert_record(0, "prompt", "prompt", None);
     let workflow = scan.assert_record(1, "workflow", "workflow", None);
     let encoder = scan.assert_record(2, "Encoder", "TSSE", None);
-    assert_prompt_graph(prompt, &AUDIO_NODES);
+    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
     assert_workflow_graph(workflow, &AUDIO_NODES, 0);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
@@ -306,7 +337,7 @@ fn golden_saveaudioadvanced_flac_real_sample_keeps_prompt_and_workflow() {
     let workflow = scan.assert_record(2, "workflow", "workflow", None);
     let encoder = scan.assert_record(3, "Encoder", "encoder", None);
     assert_eq!(vendor, LAVF);
-    assert_prompt_graph(prompt, &AUDIO_NODES);
+    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
     assert_workflow_graph(workflow, &AUDIO_NODES, 0);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
@@ -330,7 +361,7 @@ fn golden_saveaudioadvanced_opus_real_sample_keeps_stream_level_prompt_and_workf
     let workflow = scan.assert_record(2, "workflow", "workflow", Some("stream=0"));
     let encoder = scan.assert_record(3, "Encoder", "encoder", Some("stream=0"));
     assert_eq!(vendor, LAVF);
-    assert_prompt_graph(prompt, &AUDIO_NODES);
+    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
     assert_workflow_graph(workflow, &AUDIO_NODES, 0);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
@@ -349,7 +380,7 @@ fn realsample_saveaudioadvanced_opus_without_extra_pnginfo_has_prompt_only() {
     let prompt = scan.assert_record(1, "prompt", "prompt", Some("stream=0"));
     let encoder = scan.assert_record(2, "Encoder", "encoder", Some("stream=0"));
     assert_eq!(vendor, LAVF);
-    assert_prompt_graph(prompt, &AUDIO_NODES);
+    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
     assert_eq!(encoder, LAVF);
 }
 
@@ -359,4 +390,13 @@ fn assert_generation_keywords(prompt: &str, workflow: &str) {
         AvKeyRole::Generation
     );
     assert_eq!(role_of_ignore_ascii_case(workflow), AvKeyRole::Workflow);
+}
+
+#[test]
+fn fixture_files_match_recorded_size_and_crc32() {
+    for (name, expected_len, expected_crc) in FIXTURE_FILES {
+        let bytes = std::fs::read(fixture_path(name)).expect("read fixture");
+        assert_eq!(bytes.len(), expected_len, "size of {name}");
+        assert_eq!(crc32fast::hash(&bytes), expected_crc, "crc32 of {name}");
+    }
 }

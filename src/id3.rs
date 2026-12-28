@@ -126,8 +126,10 @@ pub fn scan_mp3(bytes: &[u8]) -> Id3Scan {
         if start >= leading_end {
             let tag = scan(&bytes[start..]);
             out.records.extend(tag.records);
-            if tag.incomplete.is_some() && out.incomplete.is_none() {
-                out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+            if let Some(reason) = tag.incomplete {
+                if out.incomplete.is_none() {
+                    out.incomplete = Some(reason);
+                }
             }
         }
     }
@@ -343,21 +345,26 @@ fn walk_frames(
         };
         cursor = frame.end;
         frames += 1;
-        let (frame_records, frame_reason) = frame_records(&frame, major, unsync_frame);
+        // 残り枠 + 1 件までしか生成させない（複数値フレームでも上限超過を検出でき、
+        // 上限を超えるレコードを大量に生成しない）。
+        let remaining = MAX_RECORDS_PER_BLOCK - records.len();
+        let (frame_records, frame_reason) =
+            frame_records(&frame, major, unsync_frame, remaining + 1);
         if frame_incomplete.is_none() {
             frame_incomplete = frame_reason;
         }
-        for record in frame_records {
-            if records.len() >= MAX_RECORDS_PER_BLOCK {
-                return WalkOutcome {
-                    frames,
-                    end: cursor,
-                    stopped_at_padding: false,
-                    result: Err(ScanIncompleteReason::LimitReached),
-                    frame_incomplete,
-                };
-            }
+        let overflow = frame_records.len() > remaining;
+        for record in frame_records.into_iter().take(remaining) {
             records.push(record);
+        }
+        if overflow {
+            return WalkOutcome {
+                frames,
+                end: cursor,
+                stopped_at_padding: false,
+                result: Err(ScanIncompleteReason::LimitReached),
+                frame_incomplete,
+            };
         }
     }
     WalkOutcome {
@@ -511,6 +518,7 @@ fn frame_records(
     frame: &Frame,
     major: u8,
     unsync_frame: bool,
+    max_values: usize,
 ) -> (Vec<RecordView<'static>>, Option<ScanIncompleteReason>) {
     let id = normalized_id(frame.id);
     let keyword = frame_keyword(frame.id);
@@ -544,10 +552,13 @@ fn frame_records(
     };
     // 追加フィールドの並びは版で異なる（§6.4.4）。grouping の 1 バイトは種類を
     // 問わず読み飛ばす。
-    let (mut data, declared_uncompressed) = match major {
-        3 => skip_v23_fields(&stored, frame.format_flags, &mut tokens),
+    let (mut data, declared_uncompressed, fields_incomplete) = match major {
+        3 => {
+            let (data, declared) = skip_v23_fields(&stored, frame.format_flags, &mut tokens);
+            (data, declared, None)
+        }
         4 => skip_v24_fields(&stored, frame.format_flags, &mut tokens),
-        _ => (stored, None),
+        _ => (stored, None, None),
     };
     if compressed {
         let limit = MAX_VALUE_BYTES;
@@ -557,7 +568,7 @@ fn frame_records(
             tokens.push_token("compressed");
             return (
                 vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
-                Some(ScanIncompleteReason::LimitReached),
+                fields_incomplete.or(Some(ScanIncompleteReason::LimitReached)),
             );
         }
         match inflate_frame(&data, limit) {
@@ -567,7 +578,7 @@ fn frame_records(
                 tokens.push_token("compressed");
                 return (
                     vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
-                    Some(ScanIncompleteReason::LimitReached),
+                    fields_incomplete.or(Some(ScanIncompleteReason::LimitReached)),
                 );
             }
             Err(InflateError::InvalidData) => {
@@ -575,13 +586,13 @@ fn frame_records(
                 tokens.push_token("compressed");
                 return (
                     vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
-                    Some(ScanIncompleteReason::StructureUnresolved),
+                    fields_incomplete.or(Some(ScanIncompleteReason::StructureUnresolved)),
                 );
             }
         }
     }
 
-    let decoded = decode_body(id, &data, major);
+    let decoded = decode_body(id, &data, major, max_values);
     let mut all = DetailTokens::new();
     all.extend(tokens);
     if let Some(extra) = decoded.tokens {
@@ -593,7 +604,8 @@ fn frame_records(
         .into_iter()
         .map(|body| record_for_owned(decoded.label.clone(), keyword.clone(), body, all.clone()))
         .collect();
-    (records, None)
+    // 追加フィールドの破損（DLI 不正など）は記録を残したまま未完として返す。
+    (records, fields_incomplete)
 }
 
 /// 復号した1フレーム分。
@@ -606,7 +618,7 @@ struct Decoded {
     tokens: Option<DetailTokens>,
 }
 
-fn decode_body(id: [u8; 4], data: &[u8], major: u8) -> Decoded {
+fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decoded {
     let binary = |tokens: DetailTokens| Decoded {
         label: "ID3v2 Frame".to_owned(),
         bodies: vec![String::new()],
@@ -628,7 +640,7 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8) -> Decoded {
                 .map_or_else(|| description.clone(), |entry| entry.label.to_owned());
             Decoded {
                 label,
-                bodies: split_values(&value),
+                bodies: split_values(&value, max_values),
                 keyword: Some(description),
                 tokens: None,
             }
@@ -698,7 +710,7 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8) -> Decoded {
             let body = decode_with(rest, encoding);
             let bodies = if major == 4 {
                 // 2.4 の複数値（NUL 区切り）は値ごとに別レコードにする。
-                split_values(&body)
+                split_values(&body, max_values)
             } else {
                 vec![body.trim_end_matches('\0').to_owned()]
             };
@@ -727,10 +739,15 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8) -> Decoded {
 }
 
 /// NUL 区切りの複数値を分ける。空の値だけの場合は空文字1件を返す。
-fn split_values(body: &str) -> Vec<String> {
+///
+/// 生成は `max_values` 件で打ち切る（上限判定用に残り枠 + 1 件まで渡される）。
+/// 値を全件生成してから上限判定すると、圧縮フレーム 1 個で大量のレコードを
+/// 一時生成してしまうため。
+fn split_values(body: &str, max_values: usize) -> Vec<String> {
     let values: Vec<String> = body
         .split('\0')
         .filter(|value| !value.is_empty())
+        .take(max_values)
         .map(str::to_owned)
         .collect();
     if values.is_empty() {
@@ -797,9 +814,10 @@ fn skip_v24_fields(
     data: &[u8],
     flags: u8,
     tokens: &mut DetailTokens,
-) -> (Vec<u8>, Option<u64>) {
+) -> (Vec<u8>, Option<u64>, Option<ScanIncompleteReason>) {
     let mut cursor = 0usize;
     let mut declared_uncompressed = None;
+    let mut incomplete = None;
     if flags & 0x40 != 0 {
         cursor += 1;
     }
@@ -807,15 +825,21 @@ fn skip_v24_fields(
         cursor += 1;
     }
     if flags & 0x01 != 0 {
-        if let Some(size) = data.get(cursor..cursor + 4).and_then(synchsafe) {
-            tokens.push_number("uncompressed-bytes", size as u64);
-            declared_uncompressed = Some(size as u64);
+        match data.get(cursor..cursor + 4).and_then(synchsafe) {
+            Some(size) => {
+                tokens.push_number("uncompressed-bytes", size as u64);
+                declared_uncompressed = Some(size as u64);
+            }
+            // DLI の synchsafe が不正（高位ビット）または 4 バイトに満たない。
+            // 追加フィールドが壊れているため構造未解決とする。
+            None => incomplete = Some(ScanIncompleteReason::StructureUnresolved),
         }
         cursor += 4;
     }
     (
         data.get(cursor..).map(<[u8]>::to_vec).unwrap_or_default(),
         declared_uncompressed,
+        incomplete,
     )
 }
 
@@ -883,7 +907,7 @@ fn split_nul(data: &[u8], encoding: u8) -> (&[u8], &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_mpeg_audio, scan, scan_mp3, tag_len, Id3Scan, MAX_TAG_BYTES, MAX_VALUE_BYTES};
+    use super::{looks_like_mpeg_audio, scan, scan_mp3, split_values, tag_len, Id3Scan, MAX_TAG_BYTES, MAX_VALUE_BYTES};
     use crate::extract::ScanIncompleteReason;
     use crate::record::Source;
     use std::io::Write;
@@ -1673,6 +1697,180 @@ mod tests {
         let mut file = b"ID3\x03\x00\x00".to_vec();
         file.extend_from_slice(&synchsafe(MAX_TAG_BYTES + 1));
         let scan = scan(&file);
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn split_values_stops_at_the_given_limit() {
+        assert_eq!(split_values("a\0b\0c\0d", 3), ["a", "b", "c"]);
+        assert_eq!(split_values("a\0b", 1), ["a"]);
+        assert_eq!(split_values("", 3), [""]);
+    }
+
+    #[test]
+    fn compressed_frame_at_the_declared_and_actual_limit_completes() {
+        // 宣言解凍後サイズ = 上限ちょうど、実解凍量は小さい → 読める。
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&text(3, b"ok")).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut payload = (MAX_VALUE_BYTES as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(&compressed);
+        let frame = frame_v23(b"TIT2", 0x80, &payload);
+        let small = scan(&tag(3, 0, &frame));
+        assert_eq!(bodies(&small), ["ok"]);
+        assert_eq!(
+            small.records[0].detail.as_deref(),
+            Some("uncompressed-bytes=67108864")
+        );
+        assert_eq!(small.incomplete, None);
+
+        // 宣言解凍後サイズ = 上限ちょうど、実解凍量も上限ちょうど → 読める。
+        let decompressed = vec![0u8; MAX_VALUE_BYTES];
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&decompressed).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut payload = (MAX_VALUE_BYTES as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(&compressed);
+        let frame = frame_v23(b"PRIV", 0x80, &payload);
+        let full = scan(&tag(3, 0, &frame));
+        assert_eq!(full.records.len(), 1);
+        assert_eq!(full.records[0].label, "ID3v2 PRIV");
+        assert!(full.records[0].body.is_empty());
+        assert_eq!(
+            full.records[0].detail.as_deref(),
+            Some("uncompressed-bytes=67108864;owner=;bytes=67108864")
+        );
+        assert_eq!(full.incomplete, None);
+    }
+
+    #[test]
+    fn compressed_multi_value_frame_at_the_value_limit_is_capped() {
+        // 宣言＝実解凍量＝64 MiB の TXXX に大量の複数値。全件を生成せず 4096 件で
+        // 打ち切り、保持 4096 件＋limit-reached を返す。
+        let mut decoded = Vec::with_capacity(MAX_VALUE_BYTES);
+        decoded.push(0x00);
+        decoded.push(b'd');
+        decoded.push(0x00);
+        while decoded.len() < MAX_VALUE_BYTES {
+            decoded.push(b'v');
+            if decoded.len() < MAX_VALUE_BYTES {
+                decoded.push(0x00);
+            }
+        }
+        assert_eq!(decoded.len(), MAX_VALUE_BYTES);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&decoded).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut payload = (MAX_VALUE_BYTES as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(&compressed);
+        let frame = frame_v23(b"TXXX", 0x80, &payload);
+        let scan = scan(&tag(3, 0, &frame));
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn compressed_frame_failures_keep_walking_and_report_reasons() {
+        // 上限超過フレームを挟んでも前後のフレームは読み、未完（LimitReached）を残す。
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"tiny").unwrap();
+        let tiny = encoder.finish().unwrap();
+        let mut oversized = ((MAX_VALUE_BYTES + 1) as u32).to_be_bytes().to_vec();
+        oversized.extend_from_slice(&tiny);
+        let frames = [
+            frame_v23(b"TIT2", 0, &text(3, b"before")),
+            frame_v23(b"TPE1", 0x80, &oversized),
+            frame_v23(b"TALB", 0, &text(3, b"after")),
+        ]
+        .concat();
+        let limit_scan = scan(&tag(3, 0, &frames));
+        assert_eq!(bodies(&limit_scan), ["before", "", "after"]);
+        assert_eq!(
+            keywords(&limit_scan),
+            [Some("TIT2"), Some("TPE1"), Some("TALB")]
+        );
+        assert_eq!(limit_scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        // zlib 破損フレームを挟んだ場合は構造未解決。
+        let mut broken = 64u32.to_be_bytes().to_vec();
+        broken.extend_from_slice(b"not zlib at all");
+        let frames = [
+            frame_v23(b"TIT2", 0, &text(3, b"before")),
+            frame_v23(b"TPE1", 0x80, &broken),
+            frame_v23(b"TALB", 0, &text(3, b"after")),
+        ]
+        .concat();
+        let broken_scan = scan(&tag(3, 0, &frames));
+        assert_eq!(bodies(&broken_scan), ["before", "", "after"]);
+        assert_eq!(
+            broken_scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v24_compressed_frame_failures_without_dli_report_reasons() {
+        // 2.4 の圧縮フラグ（DLI なし）でも実解凍量超過は LimitReached。
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+        let frame = frame_v24(b"TIT2", 0x08, &compressed);
+        let overflow_scan = scan(&tag(4, 0, &frame));
+        assert_eq!(overflow_scan.records.len(), 1);
+        assert!(overflow_scan.records[0].body.is_empty());
+        assert_eq!(overflow_scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        // zlib 破損は StructureUnresolved。
+        let frame = frame_v24(b"TIT2", 0x08, b"not zlib at all");
+        let broken_scan = scan(&tag(4, 0, &frame));
+        assert_eq!(broken_scan.records.len(), 1);
+        assert!(broken_scan.records[0].body.is_empty());
+        assert_eq!(
+            broken_scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v24_invalid_or_truncated_dli_is_incomplete() {
+        // DLI の synchsafe に高位ビットが立っている。
+        let payload = [0x80u8, 0, 0, 0, 0x00, b'o', b'k'];
+        let frame = frame_v24(b"TIT2", 0x01, &payload);
+        let invalid_scan = scan(&tag(4, 0, &frame));
+        assert_eq!(bodies(&invalid_scan), ["ok"]);
+        assert_eq!(
+            invalid_scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+
+        // DLI の 4 バイトが揃っていない。
+        let frame = frame_v24(b"TIT2", 0x01, &[0x00, 0x00]);
+        let truncated_scan = scan(&tag(4, 0, &frame));
+        assert_eq!(truncated_scan.records.len(), 1);
+        assert_eq!(
+            truncated_scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn tail_tag_keeps_the_limit_reached_reason() {
+        let mut file = b"junk".to_vec();
+        file.extend_from_slice(b"ID3\x03\x00\x00");
+        file.extend_from_slice(&synchsafe(MAX_TAG_BYTES));
+        // 末尾フッタ（3DI）。サイズ 10 で開始位置 4 を指す。
+        file.extend_from_slice(b"3DI\x04\x00\x00\x00\x00\x00\x0a");
+        assert_eq!(file.len(), 24);
+        let scan = scan_mp3(&file);
         assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }

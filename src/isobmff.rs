@@ -217,6 +217,10 @@ struct Walker<'a> {
     unproven: bool,
     /// mdta `keys` の名前（1始まりの項番で引く）。
     keys: Vec<String>,
+    /// ブロック単位（ilst / 旧式 udta テキスト）のレコード数上限を有効にするか。
+    block_active: bool,
+    /// 現在のブロックで発行したレコード数。
+    block_records: usize,
 }
 
 impl<'a> Walker<'a> {
@@ -228,6 +232,8 @@ impl<'a> Walker<'a> {
             steps: 0,
             unproven: false,
             keys: Vec::new(),
+            block_active: false,
+            block_records: 0,
         }
     }
 
@@ -241,6 +247,15 @@ impl<'a> Walker<'a> {
         if self.records.len() >= MAX_TOTAL_RECORDS {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
+        }
+        if self.block_active {
+            // ブロックあたりのタグ件数上限はレコード単位（項・エントリ単位ではない）。
+            // 追加が上限を超える時点で打ち切り、ちょうど上限で追加が無ければ完了。
+            if self.block_records >= MAX_TAGS_PER_BLOCK {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.block_records += 1;
         }
         if self.unproven {
             record.detail = Some(match record.detail {
@@ -454,7 +469,13 @@ impl<'a> Walker<'a> {
     /// `ilst` atom。項（アイテム）ごとに `data` atom を読む。
     fn handle_ilst(&mut self, atom: &Atom<'a>) {
         let saved_unproven = self.unproven;
+        let saved_block_active = self.block_active;
+        let saved_block_records = self.block_records;
+        self.block_active = true;
+        self.block_records = 0;
         self.handle_ilst_inner(atom);
+        self.block_active = saved_block_active;
+        self.block_records = saved_block_records;
         self.unproven = saved_unproven;
     }
 
@@ -464,18 +485,12 @@ impl<'a> Walker<'a> {
             return;
         }
         let mut cursor = atom.start + atom.header_len;
-        let mut items = 0usize;
         while cursor < atom.end {
             if self.steps >= MAX_ATOM_STEPS {
                 self.mark(ScanIncompleteReason::LimitReached);
                 return;
             }
-            if items >= MAX_TAGS_PER_BLOCK {
-                self.mark(ScanIncompleteReason::LimitReached);
-                return;
-            }
             self.steps += 1;
-            items += 1;
             let Some(item) = self.read_child(cursor, atom.end) else {
                 self.mark(ScanIncompleteReason::StructureUnresolved);
                 return;
@@ -513,7 +528,11 @@ impl<'a> Walker<'a> {
             };
             match &child.kind {
                 b"data" => {
-                    if let Some(value) = parse_data(child.payload) {
+                    if datas.len() >= MAX_TAGS_PER_BLOCK {
+                        // 1 項に上限を超える data が並ぶ場合も、保持する候補を
+                        // 上限件数で打ち切る（レコード側の上限判定は emit 時）。
+                        self.mark(ScanIncompleteReason::LimitReached);
+                    } else if let Some(value) = parse_data(child.payload) {
                         datas.push(value);
                     } else {
                         self.mark(ScanIncompleteReason::StructureUnresolved);
@@ -631,6 +650,16 @@ impl<'a> Walker<'a> {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
+        let saved_block_active = self.block_active;
+        let saved_block_records = self.block_records;
+        self.block_active = true;
+        self.block_records = 0;
+        self.emit_legacy_entries(&key, payload);
+        self.block_active = saved_block_active;
+        self.block_records = saved_block_records;
+    }
+
+    fn emit_legacy_entries(&mut self, key: &str, payload: &[u8]) {
         // 仕様どおりサイズが4バイトヘッダを含む形を先に試し、実在の書き手の多数派で
         // ある「サイズ＝テキスト長」の形へフォールバックする。両方が解析できる場合は、
         // 仕様形だけが空エントリ（ヌルパディング）を挟むときは「サイズ＝テキスト長」を
@@ -656,7 +685,7 @@ impl<'a> Walker<'a> {
                 if text.is_empty() {
                     continue;
                 }
-                self.emit_legacy_entry(&key, language, text);
+                self.emit_legacy_entry(key, language, text);
             }
             return;
         }
@@ -664,7 +693,7 @@ impl<'a> Walker<'a> {
         let mut tokens = DetailTokens::new();
         tokens.push_token("decoding=heuristic");
         let body = heuristic_decode(payload);
-        self.push_legacy_record(&key, body, tokens);
+        self.push_legacy_record(key, body, tokens);
     }
 
     /// 旧式テキストの1エントリ。言語コードで復号方式を決める。
@@ -1849,15 +1878,106 @@ mod tests {
     }
 
     #[test]
-    fn per_block_tag_limit_is_reported_incomplete() {
-        let keys: Vec<String> = (0..4097).map(|index| format!("key{index}")).collect();
+    fn keys_limit_is_reported_incomplete() {
+        // keys の件数上限（4096）。ilst は 1 項だけなので items 上限とは分離。
+        let keys: Vec<String> = (1..=4097).map(|index| format!("key{index}")).collect();
         let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let items: Vec<Vec<u8>> = (1..=4097)
-            .map(|index| mdta_item(index as u32, vec![data_atom(1, format!("v{index}").as_bytes())]))
-            .collect();
+        let items = vec![mdta_item(1, vec![data_atom(1, b"v")])];
         let file = mdta_file(&key_refs, items);
         let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_record_limit_is_reported_incomplete() {
+        // 1 項に 5000 個の data。レコード単位の 4096 件で打ち切る。
+        let datas: Vec<Vec<u8>> = (0..5000).map(|_| data_atom(1, b"v")).collect();
+        let file = mdta_file(&["prompt"], vec![mdta_item(1, datas)]);
+        let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_record_limit_exactly_with_trailing_free_completes() {
+        let items: Vec<Vec<u8>> = (0..4096)
+            .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
+            .collect();
+        let mut items = items;
+        items.push(named_item(b"free", vec![]));
+        let file = mdta_file(&["prompt"], items);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn legacy_udta_entries_are_capped_at_the_block_record_limit() {
+        let mut payload = Vec::new();
+        for index in 0..5000 {
+            let text = format!("v{}", index % 10);
+            let size = (text.len() + 4) as u16;
+            payload.extend_from_slice(&size.to_be_bytes());
+            payload.extend_from_slice(&0x55C4u16.to_be_bytes());
+            payload.extend_from_slice(text.as_bytes());
+        }
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn total_record_limit_exactly_completes() {
+        let mut children = vec![keys_atom(&["prompt"])];
+        for _ in 0..4 {
+            let items: Vec<Vec<u8>> = (0..4096)
+                .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
+                .collect();
+            children.push(ilst(items));
+        }
+        let file = mp4(
+            b"isom",
+            vec![atom(b"moov", &atom(b"udta", &iso_meta(children)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn depth_at_the_limit_is_read() {
+        let meta = iso_meta(vec![
+            keys_atom(&["prompt"]),
+            ilst(vec![mdta_item(1, vec![data_atom(1, b"kept")])]),
+        ]);
+        let mut nested = meta;
+        for _ in 0..15 {
+            nested = atom(b"trak", &nested);
+        }
+        let file = mp4(b"isom", vec![atom(b"moov", &nested)]);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["kept"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn depth_over_the_limit_is_reported_incomplete() {
+        let meta = iso_meta(vec![
+            keys_atom(&["prompt"]),
+            ilst(vec![mdta_item(1, vec![data_atom(1, b"kept")])]),
+        ]);
+        let mut nested = meta;
+        for _ in 0..16 {
+            nested = atom(b"trak", &nested);
+        }
+        let file = mp4(b"isom", vec![atom(b"moov", &nested)]);
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 

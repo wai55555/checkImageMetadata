@@ -374,7 +374,7 @@ impl Walker {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, read_page, scan, OggScan, MAX_SCAN_BYTES};
+    use super::{detect, read_page, scan, OggScan, Page, Walker, MAX_PACKET_BYTES, MAX_SCAN_BYTES};
     use crate::extract::{Format, ScanIncompleteReason};
     use crate::record::Source;
 
@@ -563,6 +563,90 @@ mod tests {
         assert_eq!(scan.records.len(), 2);
         assert_eq!(bodies(&scan), ["vendor", long_prompt.as_str()]);
         assert_eq!(scan.incomplete, None);
+    }
+
+    fn new_walker() -> Walker {
+        Walker {
+            records: Vec::new(),
+            incomplete: None,
+            record_limit_reached: false,
+            streams: Vec::new(),
+            stream_index: std::collections::HashMap::new(),
+            next_stream_index: 0,
+        }
+    }
+
+    fn feed_packet(walker: &mut Walker, serial: u32, first_header: u8, packet: &[u8]) {
+        let lacing = lacing_for(packet.len());
+        let mut offset = 0usize;
+        let mut index = 0usize;
+        let mut first = true;
+        while index < lacing.len() {
+            let take = (lacing.len() - index).min(255);
+            let segments = &lacing[index..index + take];
+            let body_len: usize = segments.iter().map(|value| usize::from(*value)).sum();
+            let body = &packet[offset..offset + body_len];
+            let page = Page {
+                header_type: if first { first_header } else { 0x01 },
+                serial,
+                lacing: segments,
+                body,
+                end: 0,
+            };
+            walker.handle_page(&page);
+            offset += body_len;
+            index += take;
+            first = false;
+        }
+    }
+
+    #[test]
+    fn packet_at_the_packet_limit_is_read() {
+        // OpusTags パケット全体（マジック含む）がちょうど 64 MiB。
+        let mut packet = b"OpusTags".to_vec();
+        let vendor = b"v";
+        packet.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        packet.extend_from_slice(vendor);
+        packet.extend_from_slice(&1u32.to_le_bytes());
+        let value_len = MAX_PACKET_BYTES - 8 - 4 - vendor.len() - 4 - 4 - 2;
+        let entry_len = value_len + 2;
+        packet.extend_from_slice(&(entry_len as u32).to_le_bytes());
+        packet.extend_from_slice(b"K=");
+        packet.resize(MAX_PACKET_BYTES, b'x');
+        assert_eq!(packet.len(), MAX_PACKET_BYTES);
+
+        let mut walker = new_walker();
+        let head = opus_head();
+        feed_packet(&mut walker, 0x3000, 0x02, &head);
+        feed_packet(&mut walker, 0x3000, 0x00, &packet);
+        walker.finish();
+        assert_eq!(walker.records.len(), 2);
+        assert_eq!(walker.records[0].keyword.as_deref(), Some("vendor"));
+        assert_eq!(walker.records[1].keyword.as_deref(), Some("K"));
+        assert_eq!(walker.records[1].body.len(), value_len);
+        assert_eq!(walker.incomplete, None);
+    }
+
+    #[test]
+    fn packet_over_the_packet_limit_marks_done_and_keeps_later_streams() {
+        let packet = vec![0u8; MAX_PACKET_BYTES + 1];
+        let mut walker = new_walker();
+        let head = opus_head();
+        feed_packet(&mut walker, 0x3000, 0x02, &head);
+        feed_packet(&mut walker, 0x3000, 0x00, &packet);
+        assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        // 上限超過したストリームの後続は打ち切るが、別ストリームは読む。
+        let head2 = opus_head();
+        feed_packet(&mut walker, 0x4000, 0x02, &head2);
+        let tags = opus_tags("vendor2", &["prompt=kept"]);
+        feed_packet(&mut walker, 0x4000, 0x00, &tags);
+        walker.finish();
+        assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert!(walker
+            .records
+            .iter()
+            .any(|record| record.body.as_ref() == "kept"));
     }
 
     #[test]

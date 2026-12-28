@@ -1760,6 +1760,38 @@ mod tests {
     }
 
     #[test]
+    fn tag_count_exactly_completes() {
+        let mut tag_payload = Vec::new();
+        for index in 0..4096 {
+            tag_payload.extend_from_slice(&simple_tag(
+                &format!("KEY{index}"),
+                &format!("v{index}"),
+            ));
+        }
+        let segment = tags(&tag(&tag_payload));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn record_total_limit_exactly_completes() {
+        let mut block = Vec::new();
+        let one = simple_tag("K", "v");
+        for _ in 0..4096 {
+            block.extend_from_slice(&one);
+        }
+        let tags_element = tags(&tag(&block));
+        let mut segment = Vec::new();
+        for _ in 0..4 {
+            segment.extend_from_slice(&tags_element);
+        }
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
     fn an_element_walk_that_reaches_the_step_limit_stops_as_incomplete() {
         // 2 バイトの Void 要素を歩数上限より多く並べる。
         let elements = MAX_ELEMENT_STEPS + 1;
