@@ -297,8 +297,8 @@ struct Walker<'a> {
     steps: usize,
     /// 復旧・フォールバック経路を通ったか（以後のレコードに印を付ける）。
     unproven: bool,
-    /// 構造解析で確定した要素の範囲（フォールバック候補との重なり判定）。
-    covered: Vec<(usize, usize)>,
+    /// 構造解析で確定した要素の範囲（start 昇順・非重複の区間マップ）。
+    covered: std::collections::BTreeMap<usize, usize>,
     /// Segment のデータ終端（SeekHead のジャンプ先をこの範囲に限る）。
     segment_data_end: usize,
     /// 解析済み `Tags` 要素の開始位置（SeekHead ジャンプとの二重読み防止）。
@@ -316,7 +316,7 @@ impl<'a> Walker<'a> {
             incomplete: None,
             steps: 0,
             unproven: false,
-            covered: Vec::new(),
+            covered: std::collections::BTreeMap::new(),
             parsed_tags: std::collections::HashSet::new(),
             segment_data_start: 0,
             segment_data_end: 0,
@@ -337,29 +337,40 @@ impl<'a> Walker<'a> {
         self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
-    /// 確定済み範囲を start 昇順・非重複（隣接は結合）で保持する。
+    /// 確定済み範囲を start 昇順・非重複（隣接は結合）の BTreeMap で保持し、
+    /// 挿入・結合・重なり判定を O(log n) で行う（降順挿入でも要素移動しない）。
     fn cover(&mut self, start: usize, end: usize) {
         if end <= start {
             return;
         }
-        let mut start = start;
-        let mut end = end;
-        let index = self.covered.partition_point(|(_, covered_end)| *covered_end < start);
-        let mut merge_end = index;
-        while merge_end < self.covered.len() && self.covered[merge_end].0 <= end {
-            start = start.min(self.covered[merge_end].0);
-            end = end.max(self.covered[merge_end].1);
-            merge_end += 1;
+        let mut new_start = start;
+        let mut new_end = end;
+        // 直前の区間が接する／重なる場合は取り込む。
+        if let Some((&covered_start, &covered_end)) = self.covered.range(..start).next_back() {
+            if covered_end >= start {
+                new_start = covered_start;
+                new_end = new_end.max(covered_end);
+                self.covered.remove(&covered_start);
+            }
         }
-        self.covered.splice(index..merge_end, [(start, end)]);
+        // 新区間の範囲に始まる区間を順に取り込む（new_end は単調増加）。
+        while let Some((&covered_start, &covered_end)) =
+            self.covered.range(new_start..=new_end).next()
+        {
+            self.covered.remove(&covered_start);
+            new_end = new_end.max(covered_end);
+        }
+        self.covered.insert(new_start, new_end);
     }
 
     fn overlaps_covered(&self, start: usize, end: usize) -> bool {
         if end <= start {
             return false;
         }
-        let index = self.covered.partition_point(|(covered_start, _)| *covered_start < end);
-        index > 0 && self.covered[index - 1].1 > start
+        match self.covered.range(..end).next_back() {
+            Some((_, covered_end)) => *covered_end > start,
+            None => false,
+        }
     }
 
     fn push_record(&mut self, mut record: RecordView<'static>) {
@@ -1873,12 +1884,38 @@ mod tests {
     fn validation_simple_tag_depth_limit_matches_parser() {
         let ok_doc = nested_simple_document(16);
         assert!(super::validate_tags(&ok_doc, 0, ok_doc.len()));
+        let boundary_doc = nested_simple_document(17);
+        assert!(!super::validate_tags(&boundary_doc, 0, boundary_doc.len()));
         let deep_doc = nested_simple_document(20);
         assert!(!super::validate_tags(&deep_doc, 0, deep_doc.len()));
     }
 
     #[test]
+    fn fallback_validation_rejects_deeply_nested_candidate_without_abort() {
+        let mut tag_payload = element(&ID_TAG_NAME, b"NAME");
+        tag_payload.extend_from_slice(&element(&ID_TAG_STRING, b"v"));
+        let mut nested = element(&ID_SIMPLE_TAG, &tag_payload);
+        for _ in 1..20 {
+            nested = element(&ID_SIMPLE_TAG, &nested);
+        }
+        let tags_element = tags(&tag(&nested));
+        let mut payload = ID_CLUSTER.to_vec();
+        payload.extend_from_slice(&vint(usize::MAX / 2, None));
+        payload.extend_from_slice(&tags_element);
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&element(
+            &ID_SEGMENT,
+            &unknown_size_element(&ID_CLUSTER, &payload),
+        ));
+        let scan = scan(&file).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert!(scan.incomplete.is_some());
+    }
+
+    #[test]
     fn many_empty_tags_elements_are_processed_linearly() {
+        // 処理量の assert は行わない（時間依存）。二乗化への退行では約50億回の
+        // 比較になり実用上破綻する規模で、結果と完了だけを固定する。
         let count = 100_000usize;
         let mut segment = Vec::with_capacity(count * 5);
         for _ in 0..count {
@@ -1895,15 +1932,47 @@ mod tests {
         walker.cover(0, 5);
         walker.cover(10, 15);
         walker.cover(5, 10);
-        assert_eq!(walker.covered, vec![(0, 15)]);
+        assert_eq!(walker.covered.len(), 1);
+        assert_eq!(walker.covered.get(&0), Some(&15));
         assert!(walker.overlaps_covered(0, 1));
+        assert!(walker.overlaps_covered(6, 8));
         assert!(walker.overlaps_covered(14, 16));
         assert!(!walker.overlaps_covered(15, 20));
         assert!(!walker.overlaps_covered(15, 15));
-        for index in 0..1000 {
+
+        // 左隣接クエリ（終端＝covered 開始）は重ならない。
+        let mut walker = super::Walker::new(&[]);
+        walker.cover(5, 10);
+        assert!(!walker.overlaps_covered(0, 5));
+        assert!(walker.overlaps_covered(0, 6));
+        assert!(walker.overlaps_covered(6, 8));
+        assert!(!walker.overlaps_covered(10, 12));
+        // 包囲マージ・包含挿入。
+        walker.cover(4, 12);
+        assert_eq!(walker.covered.len(), 1);
+        assert_eq!(walker.covered.get(&4), Some(&12));
+        walker.cover(5, 10);
+        assert_eq!(walker.covered.len(), 1);
+        assert_eq!(walker.covered.get(&4), Some(&12));
+        walker.cover(0, 20);
+        assert_eq!(walker.covered.len(), 1);
+        assert_eq!(walker.covered.get(&0), Some(&20));
+    }
+
+    #[test]
+    fn covered_descending_intervals_do_not_shift_existing_entries() {
+        // 降順に 10 万区間を挿入する。Vec への splice 実装では要素移動が二次時間に
+        // なるため、BTreeMap 化への退行を検出できる規模（処理時間そのものは assert しない）。
+        let count = 100_000usize;
+        let mut walker = super::Walker::new(&[]);
+        for index in (0..count).rev() {
             walker.cover(index * 10, index * 10 + 5);
         }
-        assert!(walker.covered.len() <= 1001);
+        assert_eq!(walker.covered.len(), count);
+        assert_eq!(walker.covered.get(&0), Some(&5));
+        assert_eq!(walker.covered.get(&((count - 1) * 10)), Some(&((count - 1) * 10 + 5)));
+        assert!(walker.overlaps_covered((count - 1) * 10 + 4, count * 10));
+        assert!(!walker.overlaps_covered(count * 10, count * 10 + 5));
     }
 
     #[test]
@@ -1981,7 +2050,8 @@ mod tests {
     #[test]
     fn target_type_length_is_not_rescanned_for_rejected_tags() {
         // 8 MiB の TargetType＋10000 SimpleTag。キャッシュなしでは TargetType 長の
-        // 全走査が 10000 回反復される規模。1 回計算なら即座に終わる。
+        // 全走査が 10000 回反復される規模。処理時間は assert せず（時間依存）、
+        // 件数・理由で規模を固定する。
         let target_type = "T".repeat(8 * 1024 * 1024);
         let mut payload =
             element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));

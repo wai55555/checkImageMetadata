@@ -281,8 +281,15 @@ struct KeyNormalized {
 }
 
 fn slice_range(container: &str, part: &str) -> std::ops::Range<usize> {
-    let start = (part.as_ptr() as usize) - (container.as_ptr() as usize);
-    start..start + part.len()
+    let container_start = container.as_ptr() as usize;
+    let container_end = container_start + container.len();
+    let part_start = part.as_ptr() as usize;
+    // 前提: part は container の部分文字列（現在の av_keys の全分岐で成立する）。
+    debug_assert!(part_start >= container_start && part_start + part.len() <= container_end);
+    let start = part_start - container_start;
+    let end = start + part.len();
+    debug_assert!(container.is_char_boundary(start) && container.is_char_boundary(end));
+    start..end
 }
 
 struct Walker<'a> {
@@ -736,8 +743,9 @@ impl<'a> Walker<'a> {
     /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
     /// 呼び出し側が項ごとに複数レコードを作る（§6.4.1）。
     fn emit_value(&mut self, key: ItemKey, data: &DataValue) {
-        debug_assert!(self.block_active, "emit_value is only called inside handle_ilst");
-        if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
+        // 不変条件: handle_ilst の block_active=true 内からのみ呼ばれる。件数上限は
+        // block_active に依存せず常に判定する（release でもゲートが外れない）。
+        if self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
@@ -767,8 +775,8 @@ impl<'a> Walker<'a> {
         freetext_mean: Option<&str>,
         mean_info: Option<MeanInfo>,
     ) {
-        debug_assert!(self.block_active, "emit_value_precomputed is only called inside handle_ilst");
-        if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
+        // 不変条件: handle_ilst の block_active=true 内からのみ呼ばれる。
+        if self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
@@ -2237,9 +2245,19 @@ mod tests {
             b"qt  ",
             vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
         );
-        let scan = scan(&file).expect("isobmff");
-        assert!(scan.records.is_empty());
-        assert_eq!(scan.incomplete, None);
+        let empty = scan(&file).expect("isobmff");
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.incomplete, None);
+
+        // 逆方向: 長さ形は None（テキスト長 5 が payload を超える）、仕様形は有効。
+        let payload = [0u8, 5, 0, 0, b'x'];
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let reverse = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&reverse), ["x"]);
+        assert_eq!(reverse.incomplete, None);
     }
 
     #[test]
@@ -2496,11 +2514,17 @@ mod tests {
 
     #[test]
     fn ilst_long_key_normalization_is_cached_for_many_data() {
-        // 8 MiB のドット無しキー＋data 4097 件。正規化を候補ごとに再走査すると
-        // 32 GB 級の走査になる規模。
+        // 8 MiB のドット無しキー＋複数項・多数 data。正規化呼び出し回数で
+        // 項ごと・候補ごとの再走査への退行を決定的に検出する。
         let key = "k".repeat(8 * 1024 * 1024);
-        let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
-        let file = mdta_file(&[key.as_str()], vec![mdta_item(1, datas)]);
+        let items: Vec<Vec<u8>> = (0..100)
+            .map(|_| {
+                let datas: Vec<Vec<u8>> = (0..4).map(|_| data_atom(1, b"v")).collect();
+                mdta_item(1, datas)
+            })
+            .collect();
+        let file = mdta_file(&[key.as_str()], items);
+        crate::av_keys::reset_normalize_calls();
         let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 4);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
@@ -2508,6 +2532,8 @@ mod tests {
             .records
             .iter()
             .all(|record| record.keyword.as_deref() == Some(key.as_str())));
+        // keys 項 1 回のみ（項ごと・data ごとの再走査なら 100〜400 回）。
+        assert_eq!(crate::av_keys::normalize_call_count(), 1);
     }
 
     #[test]
@@ -2516,6 +2542,7 @@ mod tests {
         let mean = "m".repeat(8 * 1024 * 1024);
         let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
         let file = mdta_file(&["prompt"], vec![freeform_item(&mean, "", datas)]);
+        crate::av_keys::reset_normalize_calls();
         let scan = scan(&file).expect("isobmff");
         assert!(scan.records.len() < 4097);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
@@ -2523,28 +2550,51 @@ mod tests {
             .records
             .iter()
             .all(|record| record.keyword.as_deref() == Some(mean.as_str())));
+        // keys 項 1 回＋freeform 項 1 回のみ。
+        assert_eq!(crate::av_keys::normalize_call_count(), 2);
     }
 
-    #[test]
-    fn ilst_fallback_marker_cost_matches_exact_detail_length() {
-        let key = "k".repeat(16374);
-        let items: Vec<Vec<u8>> = (0..2048)
-            .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
-            .collect();
-        let meta = iso_meta(vec![keys_atom(&[key.as_str()]), ilst(items)]);
+    fn fallback_mp4(meta: Vec<u8>) -> Vec<u8> {
         let moov = atom(b"moov", &atom(b"udta", &meta));
         let mut file = ftyp(b"isom");
         file.extend_from_slice(&4u32.to_be_bytes());
         file.extend_from_slice(b"junk");
         file.extend_from_slice(&moov);
-        let scan = scan(&file).expect("isobmff");
-        // 1 レコード = label/keyword 32748 バイト＋fallback 印 20 バイト = 32768 バイト。
-        // 2048 件でちょうど 64 MiB（区切り 1 バイトを余分に課金すると 2047 件になる）。
+        file
+    }
+
+    #[test]
+    fn ilst_fallback_marker_cost_matches_exact_detail_length() {
+        // detail 空＋label/keyword 32748＋印 20=32768。4096 項のうち予算で 2048 件。
+        let key = "k".repeat(16374);
+        let items: Vec<Vec<u8>> = (0..4096)
+            .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
+            .collect();
+        let meta = iso_meta(vec![keys_atom(&[key.as_str()]), ilst(items)]);
+        let scan = scan(&fallback_mp4(meta)).expect("isobmff");
         assert_eq!(scan.records.len(), 2048);
         assert_eq!(
             scan.incomplete,
             Some(ScanIncompleteReason::StructureUnresolved)
         );
+    }
+
+    #[test]
+    fn ilst_fallback_marker_cost_includes_detail_separator() {
+        // detail 21 バイト（country=10;language=1）＋印と区切り 21 バイトを含む 1 件 32768。
+        let key = "k".repeat(16363);
+        let items: Vec<Vec<u8>> = (0..4096)
+            .map(|_| mdta_item(1, vec![data_atom_with_locale(1, 10, 1, b"v")]))
+            .collect();
+        let meta = iso_meta(vec![keys_atom(&[key.as_str()]), ilst(items)]);
+        let scan = scan(&fallback_mp4(meta)).expect("isobmff");
+        assert_eq!(scan.records.len(), 2048);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+        let detail = scan.records[0].detail.as_deref().unwrap_or_default();
+        assert!(detail.starts_with("av-fallback-unproven;"), "{detail}");
     }
 
     #[test]
@@ -2569,10 +2619,13 @@ mod tests {
         let mean = "m".repeat(8 * 1024 * 1024);
         let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
         let file = mdta_file(&["prompt"], vec![freeform_item(&mean, "n", datas)]);
+        crate::av_keys::reset_normalize_calls();
         let scan = scan(&file).expect("isobmff");
         // 1 レコードの複製コストは mean 8 MiB＋"namespace=" と label/keyword 2 バイト分。
         assert_eq!(scan.records.len(), 7);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        // 名前あり経路でも keys 項 1 回＋項の name 正規化 1 回のみ。
+        assert_eq!(crate::av_keys::normalize_call_count(), 2);
     }
 
     #[test]
@@ -2611,6 +2664,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chosen.0[0].1, b);
+        // 長さ形が None なら仕様形（truncated も保持）、仕様形 None なら長さ形。
+        let chosen = super::select_user_data_entries(
+            Some((spec_entries(), false, true)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen.0[0].1, a);
+        assert!(chosen.1);
+        let chosen = super::select_user_data_entries(
+            None,
+            Some((length_entries(), false, true)),
+        )
+        .unwrap();
+        assert_eq!(chosen.0[0].1, b);
+        assert!(chosen.1);
     }
 
     #[test]

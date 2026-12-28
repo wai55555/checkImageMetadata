@@ -155,12 +155,29 @@ pub struct NormalizedKey<'a> {
     pub fully_qualified: Option<&'a str>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static NORMALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_normalize_calls() {
+    NORMALIZE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_call_count() -> usize {
+    NORMALIZE_CALLS.with(|calls| calls.get())
+}
+
 /// mdta `keys` の各エントリの「名前」を正規キーへ正規化する。
 ///
 /// 名前空間（4バイト）は呼び出し側で落としてから渡す。名前側がドット区切りの
 /// 完全修飾名（`com.apple.quicktime.prompt` 等）の場合は最後の要素を正規キーとし、
 /// 元の全体は [`NormalizedKey::fully_qualified`] に残す。
 pub fn normalize_mdta_name(name: &str) -> NormalizedKey<'_> {
+    #[cfg(test)]
+    NORMALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let name = name.trim_end_matches('\0');
     match name.rsplit_once('.') {
         Some((_, leaf)) if !leaf.is_empty() => NormalizedKey {
