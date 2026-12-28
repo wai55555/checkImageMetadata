@@ -204,7 +204,12 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
             true,
             &mut retry,
         );
-        if retried.is_ok() && retried_frames > decoded_frames {
+        // 2.4 の読み直しは第一歩行が失敗したときだけ走るため、フレーム数が同数でも
+        // レコード数（複数値の分割数）が増えるなら採用する。
+        if retried.is_ok()
+            && (retried_frames > decoded_frames
+                || (retried_frames == decoded_frames && retry.len() > records.len()))
+        {
             // 復旧経路（読み直し）で回収したため、未完として返す（§6.4.6）。
             out.records.extend(retry);
             out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
@@ -1146,6 +1151,44 @@ mod tests {
         raw.extend_from_slice(&[0u8; 8]);
         let scan = scan(&tag(3, 0x80, &raw));
         assert_eq!(bodies(&scan), ["\u{00FF}", "ok"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v24_plain_size_retry_is_adopted_on_matching_frame_counts() {
+        // 2.4、通常バイナリサイズで書かれた単一 TIT2（plain size 256 = 00 00 01 00）。
+        // synchsafe 読みの第一歩行は 128 バイトで切り、複数値の前半 2 レコードだけ
+        // 取れて次のヘッダ位置で失敗する。plain 読み直しは同じ 1 フレームで 4 レコード
+        // 回収するため、フレーム数が同数でもレコード数で勝る読み直しを採用する。
+        let mut text_values = "x".repeat(60);
+        text_values.push('\0');
+        text_values.push_str(&"y".repeat(65));
+        text_values.push('\0');
+        text_values.push('/');
+        text_values.push_str(&"p".repeat(61));
+        text_values.push('\0');
+        text_values.push_str(&"q".repeat(65));
+        assert_eq!(text_values.len(), 255);
+        let mut payload = vec![0x00u8];
+        payload.extend_from_slice(text_values.as_bytes());
+        assert_eq!(payload.len(), 256);
+
+        let mut frames = b"TIT2".to_vec();
+        frames.extend_from_slice(&256u32.to_be_bytes());
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend_from_slice(&payload);
+        let scan = scan(&tag(4, 0, &frames));
+        assert_eq!(
+            bodies(&scan),
+            ["x".repeat(60), "y".repeat(65), format!("/{}", "p".repeat(61)), "q".repeat(65)]
+        );
+        assert_eq!(
+            keywords(&scan),
+            [Some("TIT2"), Some("TIT2"), Some("TIT2"), Some("TIT2")]
+        );
         assert_eq!(
             scan.incomplete,
             Some(ScanIncompleteReason::StructureUnresolved)
