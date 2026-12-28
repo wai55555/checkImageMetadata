@@ -234,7 +234,13 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
             if let Some(stored_cursor) = frames_start(raw, major, flags) {
                 let mut retry = Vec::new();
                 let retried = walk_frames(raw, stored_cursor, major, true, false, &mut retry);
-                if retried.result.is_ok() && retried.frames > first.frames {
+                // 格納側にも対称の誤着地条件を課す。格納側がパディングで止まった
+                // 場合は残りが全 0 のときだけ採用し、非 0 バイトが残るなら格納側の
+                // 解釈も誤着地なので採用しない。末尾までちょうど歩けた場合は従来どおり
+                // 採用する。
+                let stored_mislanded = retried.stopped_at_padding
+                    && raw[retried.end..].iter().any(|byte| *byte != 0);
+                if retried.result.is_ok() && !stored_mislanded && retried.frames > first.frames {
                     // 復旧経路（格納長での読み直し）で回収したため、未完として返す。
                     out.records.extend(retry);
                     out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
@@ -284,7 +290,8 @@ struct WalkOutcome {
     frames: usize,
     /// 歩行を止めた位置（パディング位置または終端、失敗位置）。
     end: usize,
-    /// パディング（0 バイト）で止まったか。false なら `end == payload.len()`。
+    /// パディング（0 バイト）で止まったか。false のときは `end` が終端
+    /// （`result` が Ok）または失敗位置（`result` が Err）。
     stopped_at_padding: bool,
     result: Result<(), ScanIncompleteReason>,
 }
@@ -1284,6 +1291,43 @@ mod tests {
         assert_eq!(keywords(&scan), [Some("TIT2"), Some("TALB")]);
         assert_eq!(scan.records[1].body, "c");
         assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn v23_compliant_tag_with_a_frame_like_tail_padding_and_trailing_garbage_is_kept() {
+        // 準拠タグ（本文末尾が TPE1 フレーム様）＋全 0 パディング＋非 0 ゴミ 2 バイト。
+        // 第一歩行は誤着地の証拠（パディング後の非 0）でゲートを通るが、格納側の歩行も
+        // パディングで止まった後に非 0 が残る（格納側の誤着地）ため採用しない。
+        // 第一歩行の本文を無傷で残し、未完（構造の未解決）を立てる。
+        let mut decoded = vec![0x00u8];
+        for _ in 0..12 {
+            decoded.extend_from_slice(&[0xFF, 0x00]);
+        }
+        decoded.extend_from_slice(b"TPE1");
+        decoded.extend_from_slice(&2u32.to_be_bytes());
+        decoded.extend_from_slice(&[0, 0]);
+        decoded.extend_from_slice(&[0x00, b'a']);
+        let stored = encode_unsync(&decoded);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"TIT2");
+        raw.extend_from_slice(&(decoded.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&stored);
+        raw.extend_from_slice(&[0u8; 8]);
+        raw.extend_from_slice(&[0x01, 0x02]);
+        let scan = scan(&tag(3, 0x80, &raw));
+        assert_eq!(keywords(&scan), [Some("TIT2")]);
+        let mut expected = String::new();
+        for _ in 0..12 {
+            expected.push('\u{00FF}');
+            expected.push('\0');
+        }
+        expected.push_str("TPE1\0\0\0\u{0002}\0\0\0a");
+        assert_eq!(bodies(&scan), [expected]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     #[test]
