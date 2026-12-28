@@ -430,6 +430,21 @@ fn fixture_directory_and_readme_match_the_recorded_table() {
     assert_eq!(names, expected_names);
 
     let readme = std::fs::read_to_string(directory.join("README.md")).expect("read fixture README");
+    let header_lines: Vec<&str> = readme
+        .lines()
+        .filter(|line| line.starts_with("| ファイル"))
+        .collect();
+    assert_eq!(header_lines.len(), 1, "README table header count");
+    assert_eq!(
+        header_lines[0].split(" | ").count(),
+        5,
+        "README header must have 5 columns"
+    );
+    let separators: Vec<&str> = readme
+        .lines()
+        .filter(|line| line.starts_with("|---"))
+        .collect();
+    assert_eq!(separators, ["|---|---|---|---|---|"], "README separator row");
     let mut readme_names: Vec<String> = Vec::new();
     for line in readme.lines() {
         if line.trim_start().starts_with('|') && line != line.trim_start() {

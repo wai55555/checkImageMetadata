@@ -1942,6 +1942,34 @@ mod tests {
     }
 
     #[test]
+    fn budget_rejection_after_partial_emission_continues_walking() {
+        let description = "d".repeat(2 * 1024 * 1024);
+        let build = |values: usize| {
+            let mut payload = vec![0x00u8];
+            payload.extend_from_slice(description.as_bytes());
+            payload.push(0x00);
+            for index in 0..values {
+                if index > 0 {
+                    payload.push(0x00);
+                }
+                payload.push(b'v');
+            }
+            frame_v23(b"TXXX", 0, &payload)
+        };
+        let mut frames = build(14);
+        for _ in 0..4080 {
+            frames.extend_from_slice(&frame_v23(b"TIT2", 0, &text(3, b"a")));
+        }
+        // 残り枠 2 に対し値 3 件。1 件だけ発行後に予算棄却される。
+        frames.extend_from_slice(&build(3));
+        frames.extend_from_slice(&frame_v23(b"TIT2", 0, &text(3, b"after")));
+        let scan = scan(&tag(3, 0, &frames));
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.records.last().unwrap().body, "after");
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
     fn budget_rejection_does_not_stop_the_tag_walk() {
         let description = "d".repeat(2 * 1024 * 1024);
         let build = |values: usize| {

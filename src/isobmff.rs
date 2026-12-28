@@ -267,6 +267,24 @@ enum ItemKey {
     Named([u8; 4]),
 }
 
+#[derive(Clone)]
+enum KeyLabel {
+    Static(&'static str),
+    Range(std::ops::Range<usize>),
+}
+
+/// mdta `keys` 項ごとに 1 回だけ計算した正規化結果（ラベルとキーワードの範囲）。
+#[derive(Clone)]
+struct KeyNormalized {
+    label: KeyLabel,
+    keyword: std::ops::Range<usize>,
+}
+
+fn slice_range(container: &str, part: &str) -> std::ops::Range<usize> {
+    let start = (part.as_ptr() as usize) - (container.as_ptr() as usize);
+    start..start + part.len()
+}
+
 struct Walker<'a> {
     bytes: &'a [u8],
     records: Vec<RecordView<'static>>,
@@ -276,6 +294,8 @@ struct Walker<'a> {
     unproven: bool,
     /// mdta `keys` の名前（1始まりの項番で引く）。
     keys: Vec<String>,
+    /// `keys` 各項の正規化済みラベル・キーワード（項ごとに 1 回だけ計算）。
+    keys_normalized: Vec<KeyNormalized>,
     /// ブロック単位（ilst / 旧式 udta テキスト）のレコード数上限を有効にするか。
     block_active: bool,
     /// 現在のブロックで発行したレコード数。
@@ -293,6 +313,7 @@ impl<'a> Walker<'a> {
             steps: 0,
             unproven: false,
             keys: Vec::new(),
+            keys_normalized: Vec::new(),
             block_active: false,
             block_records: 0,
             meta_clone_budget: CloneBudget::new(),
@@ -419,6 +440,7 @@ impl<'a> Walker<'a> {
     /// この `meta` の解析が終わったら戻す。復旧印も同様に持ち越さない。
     fn handle_meta(&mut self, atom: &Atom<'a>, depth: usize) {
         let saved_keys = std::mem::take(&mut self.keys);
+        let saved_keys_normalized = std::mem::take(&mut self.keys_normalized);
         let saved_unproven = self.unproven;
         let saved_clone_budget = self.meta_clone_budget;
         self.meta_clone_budget = CloneBudget::new();
@@ -426,6 +448,7 @@ impl<'a> Walker<'a> {
         self.meta_clone_budget = saved_clone_budget;
         self.unproven = saved_unproven;
         self.keys = saved_keys;
+        self.keys_normalized = saved_keys_normalized;
     }
 
     fn handle_meta_inner(&mut self, atom: &Atom<'a>, depth: usize) {
@@ -529,6 +552,17 @@ impl<'a> Walker<'a> {
             }
             // 先頭4バイトはサイズ、続く4バイトは名前空間（mdta 等）、残りが名前。
             let name = String::from_utf8_lossy(&entry[8..]).into_owned();
+            let normalized = av_keys::normalize_mdta_name(&name);
+            let (label, keyword) = av_keys::label_and_keyword(normalized);
+            let label = if let Some(entry) = av_keys::lookup(normalized.key) {
+                KeyLabel::Static(entry.label)
+            } else {
+                KeyLabel::Range(slice_range(&name, label))
+            };
+            self.keys_normalized.push(KeyNormalized {
+                label,
+                keyword: slice_range(&name, keyword),
+            });
             self.keys.push(name);
             cursor += size;
         }
@@ -657,11 +691,26 @@ impl<'a> Walker<'a> {
         None
     }
 
-    /// 項目キーを文字列として参照する（mdta は借用、4文字キーは短い所有文字列）。
-    fn item_key_string(&self, key: ItemKey) -> Cow<'_, str> {
+    /// 項目キーのラベルとキーワードを返す。mdta は `keys` 項ごとにキャッシュした
+    /// 正規化結果を借用し、4文字キーだけ短い文字列を組み立てる。
+    fn item_label_keyword(&self, key: ItemKey) -> (Cow<'_, str>, Cow<'_, str>) {
         match key {
-            ItemKey::Mdta(index) => Cow::Borrowed(self.keys[index].as_str()),
-            ItemKey::Named(kind) => Cow::Owned(kind_to_key(&kind)),
+            ItemKey::Mdta(index) => {
+                let name = &self.keys[index];
+                let normalized = &self.keys_normalized[index];
+                let label = match &normalized.label {
+                    KeyLabel::Static(label) => Cow::Borrowed(*label),
+                    KeyLabel::Range(range) => Cow::Borrowed(&name[range.clone()]),
+                };
+                let keyword = Cow::Borrowed(&name[normalized.keyword.clone()]);
+                (label, keyword)
+            }
+            ItemKey::Named(kind) => {
+                let name = kind_to_key(&kind);
+                let normalized = av_keys::normalize_mdta_name(&name);
+                let (label, keyword) = av_keys::label_and_keyword(normalized);
+                (Cow::Owned(label.to_owned()), Cow::Owned(keyword.to_owned()))
+            }
         }
     }
 
@@ -674,9 +723,12 @@ impl<'a> Walker<'a> {
             (_, Some(mean)) if !mean.is_empty() => mean,
             _ => return false,
         };
+        // 正規化とサニタイズ後長は候補ごとに繰り返さず、この項で 1 回だけ計算する。
+        let normalized = av_keys::normalize_mdta_name(key_name);
+        let (label, keyword) = av_keys::label_and_keyword(normalized);
         let mean_info = mean.map(MeanInfo::new);
         for data in datas {
-            self.emit_value_named(key_name, data, mean, mean_info);
+            self.emit_value_precomputed(label, keyword, data, mean, mean_info);
         }
         true
     }
@@ -684,75 +736,69 @@ impl<'a> Walker<'a> {
     /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
     /// 呼び出し側が項ごとに複数レコードを作る（§6.4.1）。
     fn emit_value(&mut self, key: ItemKey, data: &DataValue) {
+        debug_assert!(self.block_active, "emit_value is only called inside handle_ilst");
         if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
         let detail_cost = detail_token_cost(data, None);
         let cost = {
-            let key_name = self.item_key_string(key);
-            let normalized = av_keys::normalize_mdta_name(&key_name);
-            let (label, keyword) = av_keys::label_and_keyword(normalized);
-            label.len().saturating_add(keyword.len()).saturating_add(detail_cost)
+            let (label, keyword) = self.item_label_keyword(key);
+            label
+                .len()
+                .saturating_add(keyword.len())
+                .saturating_add(detail_cost)
         };
-        let cost = if self.unproven {
-            cost.saturating_add(if detail_cost > 0 {
-                record::AV_FALLBACK_UNPROVEN.len() + 1
-            } else {
-                record::AV_FALLBACK_UNPROVEN.len()
-            })
-        } else {
-            cost
-        };
-        if !self.meta_clone_budget.try_charge(cost) {
-            self.mark(ScanIncompleteReason::LimitReached);
+        if !self.try_charge_clone(cost, detail_cost) {
             return;
         }
         let (label, keyword) = {
-            let key_name = self.item_key_string(key);
-            let normalized = av_keys::normalize_mdta_name(&key_name);
-            let (label, keyword) = av_keys::label_and_keyword(normalized);
-            (label.to_owned(), keyword.to_owned())
+            let (label, keyword) = self.item_label_keyword(key);
+            (label.into_owned(), keyword.into_owned())
         };
         self.push_decoded_value(label, keyword, data, None);
     }
 
-    fn emit_value_named(
+    fn emit_value_precomputed(
         &mut self,
-        key_name: &str,
+        label: &str,
+        keyword: &str,
         data: &DataValue,
         freetext_mean: Option<&str>,
         mean_info: Option<MeanInfo>,
     ) {
+        debug_assert!(self.block_active, "emit_value_precomputed is only called inside handle_ilst");
         if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
         let detail_cost = detail_token_cost(data, mean_info);
-        let cost = {
-            let normalized = av_keys::normalize_mdta_name(key_name);
-            let (label, keyword) = av_keys::label_and_keyword(normalized);
-            label.len().saturating_add(keyword.len()).saturating_add(detail_cost)
-        };
+        let cost = label
+            .len()
+            .saturating_add(keyword.len())
+            .saturating_add(detail_cost);
+        if !self.try_charge_clone(cost, detail_cost) {
+            return;
+        }
+        self.push_decoded_value(label.to_owned(), keyword.to_owned(), data, freetext_mean);
+    }
+
+    fn try_charge_clone(&mut self, base_cost: usize, detail_cost: usize) -> bool {
         let cost = if self.unproven {
-            cost.saturating_add(if detail_cost > 0 {
+            base_cost.saturating_add(if detail_cost > 0 {
                 record::AV_FALLBACK_UNPROVEN.len() + 1
             } else {
                 record::AV_FALLBACK_UNPROVEN.len()
             })
         } else {
-            cost
+            base_cost
         };
-        if !self.meta_clone_budget.try_charge(cost) {
+        if self.meta_clone_budget.try_charge(cost) {
+            true
+        } else {
             self.mark(ScanIncompleteReason::LimitReached);
-            return;
+            false
         }
-        let (label, keyword) = {
-            let normalized = av_keys::normalize_mdta_name(key_name);
-            let (label, keyword) = av_keys::label_and_keyword(normalized);
-            (label.to_owned(), keyword.to_owned())
-        };
-        self.push_decoded_value(label, keyword, data, freetext_mean);
     }
 
     fn push_decoded_value(
@@ -2179,6 +2225,8 @@ mod tests {
         let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 4096);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        // 長さ形が選ばれたことを本文長と内容で区別する（仕様形なら長さ 2）。
+        assert_eq!(bodies(&scan)[0], "\0\0\0\u{4}\0\0");
     }
 
     #[test]
@@ -2444,6 +2492,59 @@ mod tests {
         let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 4096);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_long_key_normalization_is_cached_for_many_data() {
+        // 8 MiB のドット無しキー＋data 4097 件。正規化を候補ごとに再走査すると
+        // 32 GB 級の走査になる規模。
+        let key = "k".repeat(8 * 1024 * 1024);
+        let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
+        let file = mdta_file(&[key.as_str()], vec![mdta_item(1, datas)]);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert!(scan
+            .records
+            .iter()
+            .all(|record| record.keyword.as_deref() == Some(key.as_str())));
+    }
+
+    #[test]
+    fn freeform_mean_key_normalization_is_cached_for_many_data() {
+        // name を空にして key_name を 8 MiB の mean にし、data 4097 件で走査回数を踏む。
+        let mean = "m".repeat(8 * 1024 * 1024);
+        let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
+        let file = mdta_file(&["prompt"], vec![freeform_item(&mean, "", datas)]);
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.len() < 4097);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert!(scan
+            .records
+            .iter()
+            .all(|record| record.keyword.as_deref() == Some(mean.as_str())));
+    }
+
+    #[test]
+    fn ilst_fallback_marker_cost_matches_exact_detail_length() {
+        let key = "k".repeat(16374);
+        let items: Vec<Vec<u8>> = (0..2048)
+            .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
+            .collect();
+        let meta = iso_meta(vec![keys_atom(&[key.as_str()]), ilst(items)]);
+        let moov = atom(b"moov", &atom(b"udta", &meta));
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(b"junk");
+        file.extend_from_slice(&moov);
+        let scan = scan(&file).expect("isobmff");
+        // 1 レコード = label/keyword 32748 バイト＋fallback 印 20 バイト = 32768 バイト。
+        // 2048 件でちょうど 64 MiB（区切り 1 バイトを余分に課金すると 2047 件になる）。
+        assert_eq!(scan.records.len(), 2048);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     #[test]

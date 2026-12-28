@@ -20,7 +20,7 @@ ComfyUI core ノードの実出力をそのままコピーしたフィクスチ�
 サイズと CRC32 は `tests/real_samples.rs` で自動検証します。SHA-256 は手動照合用の参考値で、テストでは検証しません。
 
 | ファイル | 内容 | サイズ | CRC32 | SHA-256（手動照合用） |
-|---|---|---|
+|---|---|---|---|---|
 | `golden_SaveVideo_mp4_00001_.mp4` | SaveVideo mp4（prompt/workflow/encoder、mdta keys/ilst） | 2526 | 0x16e15cc0 | `b2f7e660f98dfef19357dbcd4d9fcb16f017dc4c890c4b3a72adac890eee595f` |
 | `golden_SaveVideo_mov_00001_.mov` | SaveVideo mov（同上） | 2615 | 0xf29ef5b4 | `25ce4ff46f2393375453a8d8f766c28fb70ffbdff1a8de1999cb630006a8e130` |
 | `golden_SaveVideo_mkv_00001_.mkv` | SaveVideo mkv（Matroska Tags 大文字キー＋Segment Info） | 2166 | 0x186396ba | `a327cf690f725c882f14c74bf9409c3362d9eb735e76dd95235d56828727a1e6` |

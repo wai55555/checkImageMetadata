@@ -678,6 +678,27 @@ mod tests {
     }
 
     #[test]
+    fn structure_reason_wins_over_record_limit_in_real_scan() {
+        // 壊れたコメントを持つストリーム（構造未解決）＋レコード総数上限に達する4ストリーム。
+        let mut file = packet_page(0x1000, 0x02, &[&opus_head()]);
+        file.extend_from_slice(&packet_page(0x1000, 0x00, &[b"BadTags"]));
+        let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let tags = opus_tags("vendor", &refs);
+        for index in 0..4u32 {
+            let serial = 0x7000 + index;
+            file.extend_from_slice(&packet_page(serial, 0x02, &[&opus_head()]));
+            file.extend_from_slice(&packet_page(serial, 0x00, &[&tags]));
+        }
+        let scan = scan(&file).expect("ogg");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
     fn byte_limit_stop_is_wired_to_stopped_by_limit() {
         let mut file = packet_page(0x3000, 0x02, &[&opus_head()]);
         let tags = opus_tags("vendor", &["prompt=a cat"]);
@@ -734,6 +755,14 @@ mod tests {
         walker.mark(ScanIncompleteReason::FallbackNotFound);
         walker.mark(ScanIncompleteReason::LimitReached);
         assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        let mut walker = new_walker();
+        walker.mark(ScanIncompleteReason::StructureUnresolved);
+        walker.mark(ScanIncompleteReason::LimitReached);
+        assert_eq!(
+            walker.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
 
         let mut walker = new_walker();
         let head = opus_head();

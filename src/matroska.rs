@@ -302,7 +302,7 @@ struct Walker<'a> {
     /// Segment のデータ終端（SeekHead のジャンプ先をこの範囲に限る）。
     segment_data_end: usize,
     /// 解析済み `Tags` 要素の開始位置（SeekHead ジャンプとの二重読み防止）。
-    parsed_tags: Vec<usize>,
+    parsed_tags: std::collections::HashSet<usize>,
     segment_data_start: usize,
     /// 同一ファイル内の全 `Tags` 要素で共有するレコード複製予算。
     clone_budget: CloneBudget,
@@ -317,7 +317,7 @@ impl<'a> Walker<'a> {
             steps: 0,
             unproven: false,
             covered: Vec::new(),
-            parsed_tags: Vec::new(),
+            parsed_tags: std::collections::HashSet::new(),
             segment_data_start: 0,
             segment_data_end: 0,
             clone_budget: CloneBudget::new(),
@@ -337,14 +337,29 @@ impl<'a> Walker<'a> {
         self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
+    /// 確定済み範囲を start 昇順・非重複（隣接は結合）で保持する。
     fn cover(&mut self, start: usize, end: usize) {
-        self.covered.push((start, end));
+        if end <= start {
+            return;
+        }
+        let mut start = start;
+        let mut end = end;
+        let index = self.covered.partition_point(|(_, covered_end)| *covered_end < start);
+        let mut merge_end = index;
+        while merge_end < self.covered.len() && self.covered[merge_end].0 <= end {
+            start = start.min(self.covered[merge_end].0);
+            end = end.max(self.covered[merge_end].1);
+            merge_end += 1;
+        }
+        self.covered.splice(index..merge_end, [(start, end)]);
     }
 
     fn overlaps_covered(&self, start: usize, end: usize) -> bool {
-        self.covered
-            .iter()
-            .any(|(covered_start, covered_end)| start < *covered_end && *covered_start < end)
+        if end <= start {
+            return false;
+        }
+        let index = self.covered.partition_point(|(covered_start, _)| *covered_start < end);
+        index > 0 && self.covered[index - 1].1 > start
     }
 
     fn push_record(&mut self, mut record: RecordView<'static>) {
@@ -421,7 +436,7 @@ impl<'a> Walker<'a> {
                 ID_TAGS => {
                     self.cover(cursor, end_pos);
                     if !self.parsed_tags.contains(&cursor) {
-                        self.parsed_tags.push(cursor);
+                        self.parsed_tags.insert(cursor);
                         self.parse_tags(payload_start, end_pos);
                     }
                 }
@@ -560,7 +575,7 @@ impl<'a> Walker<'a> {
             return;
         }
         self.cover(target, element_end);
-        self.parsed_tags.push(target);
+        self.parsed_tags.insert(target);
         self.parse_tags(target + element.header_len, element_end);
     }
 
@@ -936,7 +951,7 @@ impl<'a> Walker<'a> {
                 continue;
             }
             self.cover(found, element_end);
-            self.parsed_tags.push(found);
+            self.parsed_tags.insert(found);
             self.unproven = true;
             self.mark(ScanIncompleteReason::StructureUnresolved);
             self.parse_tags(found + element.header_len, element_end);
@@ -1030,7 +1045,7 @@ fn validate_tag(bytes: &[u8], start: usize, end: usize, saw_simple_tag: &mut boo
         match element.id {
             ID_SIMPLE_TAG => {
                 saw_simple_here = true;
-                if !validate_simple_tag(bytes, cursor + element.header_len, element_end) {
+                if !validate_simple_tag(bytes, cursor + element.header_len, element_end, 1) {
                     return false;
                 }
             }
@@ -1046,7 +1061,10 @@ fn validate_tag(bytes: &[u8], start: usize, end: usize, saw_simple_tag: &mut boo
     cursor == end
 }
 
-fn validate_simple_tag(bytes: &[u8], start: usize, end: usize) -> bool {
+fn validate_simple_tag(bytes: &[u8], start: usize, end: usize, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
     let mut steps = 0usize;
     let mut cursor = start;
     while cursor < end {
@@ -1069,7 +1087,7 @@ fn validate_simple_tag(bytes: &[u8], start: usize, end: usize) -> bool {
             }
             ID_TAG_STRING | ID_TAG_BINARY | ID_TAG_LANGUAGE | ID_VOID | ID_CRC32 => {}
             ID_SIMPLE_TAG => {
-                if !validate_simple_tag(bytes, payload_start, element_end) {
+                if !validate_simple_tag(bytes, payload_start, element_end, depth + 1) {
                     return false;
                 }
             }
@@ -1839,6 +1857,53 @@ mod tests {
             .detail
             .as_deref()
             .is_some_and(|detail| detail.starts_with("target-type=")));
+    }
+
+    fn nested_simple_document(depth: usize) -> Vec<u8> {
+        let mut payload = element(&ID_TAG_NAME, b"NAME");
+        payload.extend_from_slice(&element(&ID_TAG_STRING, b"v"));
+        let mut nested = element(&ID_SIMPLE_TAG, &payload);
+        for _ in 1..depth {
+            nested = element(&ID_SIMPLE_TAG, &nested);
+        }
+        tag(&nested)
+    }
+
+    #[test]
+    fn validation_simple_tag_depth_limit_matches_parser() {
+        let ok_doc = nested_simple_document(16);
+        assert!(super::validate_tags(&ok_doc, 0, ok_doc.len()));
+        let deep_doc = nested_simple_document(20);
+        assert!(!super::validate_tags(&deep_doc, 0, deep_doc.len()));
+    }
+
+    #[test]
+    fn many_empty_tags_elements_are_processed_linearly() {
+        let count = 100_000usize;
+        let mut segment = Vec::with_capacity(count * 5);
+        for _ in 0..count {
+            segment.extend_from_slice(&element(&ID_TAGS, &[]));
+        }
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn covered_intervals_are_sorted_and_merged() {
+        let mut walker = super::Walker::new(&[]);
+        walker.cover(0, 5);
+        walker.cover(10, 15);
+        walker.cover(5, 10);
+        assert_eq!(walker.covered, vec![(0, 15)]);
+        assert!(walker.overlaps_covered(0, 1));
+        assert!(walker.overlaps_covered(14, 16));
+        assert!(!walker.overlaps_covered(15, 20));
+        assert!(!walker.overlaps_covered(15, 15));
+        for index in 0..1000 {
+            walker.cover(index * 10, index * 10 + 5);
+        }
+        assert!(walker.covered.len() <= 1001);
     }
 
     #[test]
