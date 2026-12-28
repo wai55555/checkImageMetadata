@@ -743,7 +743,7 @@ fn split_nul(data: &[u8], encoding: u8) -> (&[u8], &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_mpeg_audio, scan, scan_mp3, tag_len, Id3Scan};
+    use super::{looks_like_mpeg_audio, scan, scan_mp3, tag_len, Id3Scan, MAX_TAG_BYTES, MAX_VALUE_BYTES};
     use crate::extract::ScanIncompleteReason;
     use crate::record::Source;
     use std::io::Write;
@@ -1304,6 +1304,52 @@ mod tests {
         let scan = scan(&tag(3, 0, &frame_v23(b"TENC", 0, &text(3, b"a person"))));
         assert_eq!(bodies(&scan), ["a person"]);
         assert_eq!(scan.records[0].label, "Encoded By");
+    }
+
+    #[test]
+    fn tag_over_the_block_limit_is_skipped_as_incomplete() {
+        // タグヘッダの宣言サイズが 64 MB を超える。中身は読まずにスキップする。
+        let mut file = b"ID3\x03\x00\x00".to_vec();
+        file.extend_from_slice(&synchsafe(MAX_TAG_BYTES + 1));
+        let scan = scan(&file);
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn frame_count_limit_is_reported_incomplete() {
+        // ブロックあたりのフレーム件数上限 4096。4097 件目の手前で打ち切る。
+        let one = frame_v23(b"TIT2", 0, &text(3, b"a"));
+        let mut frames = Vec::with_capacity(one.len() * 4097);
+        for _ in 0..4097 {
+            frames.extend_from_slice(&one);
+        }
+        let scan = scan(&tag(3, 0, &frames));
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn compressed_frame_over_the_value_limit_is_not_inflated() {
+        // 展開すると単一タグ値の上限 64 MB を超える圧縮フレームは展開しない。
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < MAX_VALUE_BYTES);
+
+        let mut payload = ((MAX_VALUE_BYTES + 1) as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(&compressed);
+        let frame = frame_v23(b"TIT2", 0x80, &payload);
+        let scan = scan(&tag(3, 0, &frame));
+        assert_eq!(scan.records.len(), 1);
+        assert!(scan.records[0].body.is_empty());
+        let detail = scan.records[0].detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("compressed"), "{detail}");
+        assert!(detail.contains("bytes="), "{detail}");
     }
 
     #[test]

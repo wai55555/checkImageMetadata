@@ -675,6 +675,24 @@ mod tests {
     }
 
     #[test]
+    fn record_total_limit_is_reported_incomplete() {
+        // 1 ストリームあたり 4096 エントリのコメントを 4 ストリーム連結し、
+        // ファイル全体の上限 16384 件を超えたところで打ち切る。
+        let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let tags_packet = opus_tags("vendor", &refs);
+        let mut file = Vec::new();
+        for index in 0..4u32 {
+            let serial = 0x7000 + index;
+            file.extend_from_slice(&packet_page(serial, 0x02, &[&opus_head()]));
+            file.extend_from_slice(&packet_page(serial, 0, &[&tags_packet]));
+        }
+        let scan = scan(&file).expect("ogg");
+        assert_eq!(scan.records.len(), 4 * 4097);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
     fn truncated_inputs_never_panic() {
         let file = opus_file("vendor", &["prompt=a cat", "workflow={}"]);
         for length in 0..file.len() {

@@ -1774,6 +1774,78 @@ mod tests {
     }
 
     #[test]
+    fn record_total_limit_is_reported_incomplete() {
+        // 1 ブロック 4096 件の Tags を 5 つ並べ、ファイル全体の上限 16384 件で打ち切る。
+        let mut block = Vec::new();
+        let one = simple_tag("K", "v");
+        for _ in 0..4096 {
+            block.extend_from_slice(&one);
+        }
+        let tags_element = tags(&tag(&block));
+        let mut segment = Vec::new();
+        for _ in 0..5 {
+            segment.extend_from_slice(&tags_element);
+        }
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn simple_tag_nesting_over_the_depth_limit_is_reported_incomplete() {
+        // Tag の下に SimpleTag を 18 段入れ子にする（EBML の深さ上限 16 超）。
+        let mut payload = element(&ID_TAG_NAME, b"NAME");
+        payload.extend_from_slice(&element(&ID_TAG_STRING, b"value"));
+        let mut nested = element(&ID_SIMPLE_TAG, &payload);
+        for _ in 0..17 {
+            nested = element(&ID_SIMPLE_TAG, &nested);
+        }
+        let segment = tags(&tag(&nested));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn fallback_candidate_limit_is_respected() {
+        // Tags のバイト走査候補は最大 16 件。不正な候補が 16 件先にあると本物の
+        // Tags には届かない。
+        let real = tags(&tag(&simple_tag("PROMPT", "kept")));
+        let mut decoy = super::TAGS_ID_BYTES.to_vec();
+        decoy.extend_from_slice(&vint(usize::MAX / 2, None));
+        let build = |decoys: usize| {
+            let mut cluster_payload = ID_CLUSTER.to_vec();
+            cluster_payload.extend_from_slice(&vint(usize::MAX / 2, None));
+            for _ in 0..decoys {
+                cluster_payload.extend_from_slice(&decoy);
+            }
+            cluster_payload.extend_from_slice(&real);
+            let segment = unknown_size_element(&ID_CLUSTER, &cluster_payload);
+            let mut file = ebml_header("webm");
+            file.extend_from_slice(&element(&ID_SEGMENT, &segment));
+            file
+        };
+
+        let exhausted = scan(&build(16)).expect("matroska");
+        assert!(exhausted.records.is_empty());
+        assert_eq!(
+            exhausted.incomplete,
+            Some(ScanIncompleteReason::FallbackNotFound)
+        );
+
+        let adopted = scan(&build(15)).expect("matroska");
+        assert_eq!(bodies(&adopted), ["kept"]);
+        assert_eq!(
+            adopted.records[0].detail.as_deref(),
+            Some(AV_FALLBACK_UNPROVEN)
+        );
+        assert_eq!(
+            adopted.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
     fn truncated_inputs_never_panic() {
         let mut segment = info("a movie");
         segment.extend_from_slice(&tags(&tag(&[
