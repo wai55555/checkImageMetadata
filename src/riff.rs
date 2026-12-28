@@ -336,15 +336,17 @@ impl Walker {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
+        // 末尾の全 0 パディングはタグではない。最終非 0 位置を 1 回だけ求めて
+        // 走査範囲を線形に保つ（ループ毎の残り全体走査を避ける）。
+        let content_end = payload
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(4, |index| (index + 1).max(4));
         let mut cursor = 4usize;
         let mut emitted = 0usize;
-        while cursor < payload.len() {
+        while cursor < content_end {
             if !self.tick() {
                 return;
-            }
-            // 末尾の全 0 パディングはタグではない。件数上限判定の前に読み飛ばす。
-            if payload[cursor..].iter().all(|byte| *byte == 0) {
-                break;
             }
             let Some(id) = read_chunk_id(payload, cursor) else {
                 self.mark(ScanIncompleteReason::StructureUnresolved);
@@ -939,6 +941,19 @@ mod tests {
     }
 
     #[test]
+    fn huge_zero_region_with_trailing_nonzero_is_linear_and_capped() {
+        // 64 MiB の全ゼロ列＋末尾に非 0 バイト。末尾ゼロ判定が線形であることと、
+        // ゼロ chunk がレコード上限 4096 件で打ち切られることを固定する。
+        let mut payload = b"INFO".to_vec();
+        payload.resize(MAX_BLOCK_BYTES, 0);
+        payload[MAX_BLOCK_BYTES - 1] = 1;
+        let file = wav(&[chunk(b"LIST", &payload)]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
     fn info_tag_count_exactly_with_trailing_padding_completes() {
         let mut payload = b"INFO".to_vec();
         for _ in 0..4096 {
@@ -953,15 +968,22 @@ mod tests {
 
     #[test]
     fn total_record_limit_exactly_completes() {
-        let mut payload = b"INFO".to_vec();
-        for _ in 0..4096 {
-            payload.extend_from_slice(&chunk(b"I000", b"v"));
+        let mut chunks = Vec::new();
+        for block in 0..4 {
+            let mut payload = b"INFO".to_vec();
+            for index in 0..4096 {
+                let value = format!("v{}", block * 4096 + index);
+                payload.extend_from_slice(&chunk(b"I000", value.as_bytes()));
+            }
+            chunks.push(chunk(b"LIST", &payload));
         }
-        let list = chunk(b"LIST", &payload);
-        let chunks: Vec<Vec<u8>> = (0..4).map(|_| list.clone()).collect();
         let scan = scan(&wav(&chunks)).expect("riff");
         assert_eq!(scan.records.len(), 16384);
         assert_eq!(scan.incomplete, None);
+        assert_eq!(bodies(&scan)[0], "v0");
+        assert_eq!(bodies(&scan)[4095], "v4095");
+        assert_eq!(bodies(&scan)[8192], "v8192");
+        assert_eq!(bodies(&scan)[16383], "v16383");
     }
 
     #[test]

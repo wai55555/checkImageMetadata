@@ -1776,19 +1776,25 @@ mod tests {
 
     #[test]
     fn record_total_limit_exactly_completes() {
-        let mut block = Vec::new();
-        let one = simple_tag("K", "v");
-        for _ in 0..4096 {
-            block.extend_from_slice(&one);
-        }
-        let tags_element = tags(&tag(&block));
         let mut segment = Vec::new();
-        for _ in 0..4 {
-            segment.extend_from_slice(&tags_element);
+        for block in 0..4 {
+            let mut tag_payload = Vec::new();
+            for index in 0..4096 {
+                tag_payload.extend_from_slice(&simple_tag(
+                    "K",
+                    &format!("v{}", block * 4096 + index),
+                ));
+            }
+            segment.extend_from_slice(&tags(&tag(&tag_payload)));
         }
         let scan = scan(&webm(&segment)).expect("matroska");
         assert_eq!(scan.records.len(), 16384);
         assert_eq!(scan.incomplete, None);
+        let values = bodies(&scan);
+        assert_eq!(values[0], "v0");
+        assert_eq!(values[4095], "v4095");
+        assert_eq!(values[8192], "v8192");
+        assert_eq!(values[16383], "v16383");
     }
 
     #[test]

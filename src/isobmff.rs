@@ -513,6 +513,9 @@ impl<'a> Walker<'a> {
 
     fn handle_ilst_item_inner(&mut self, item: &Atom<'a>) {
         let mut datas: Vec<DataValue> = Vec::new();
+        // 発行レコード基準の上限。この項で保持する data 候補も残り枠 + 1 件に
+        // 抑える（上限判定そのものは emit 時の push_record が行う）。
+        let max_datas = MAX_TAGS_PER_BLOCK - self.block_records + 1;
         let mut mean: Option<String> = None;
         let mut name: Option<String> = None;
         let mut cursor = item.start + item.header_len;
@@ -528,14 +531,13 @@ impl<'a> Walker<'a> {
             };
             match &child.kind {
                 b"data" => {
-                    if datas.len() >= MAX_TAGS_PER_BLOCK {
-                        // 1 項に上限を超える data が並ぶ場合も、保持する候補を
-                        // 上限件数で打ち切る（レコード側の上限判定は emit 時）。
-                        self.mark(ScanIncompleteReason::LimitReached);
-                    } else if let Some(value) = parse_data(child.payload) {
-                        datas.push(value);
-                    } else {
-                        self.mark(ScanIncompleteReason::StructureUnresolved);
+                    match parse_data(child.payload) {
+                        Some(value) => {
+                            if datas.len() < max_datas {
+                                datas.push(value);
+                            }
+                        }
+                        None => self.mark(ScanIncompleteReason::StructureUnresolved),
                     }
                 }
                 b"mean" => mean = decode_fullbox_text(child.payload),
@@ -664,28 +666,33 @@ impl<'a> Walker<'a> {
         // ある「サイズ＝テキスト長」の形へフォールバックする。両方が解析できる場合は、
         // 仕様形だけが空エントリ（ヌルパディング）を挟むときは「サイズ＝テキスト長」を
         // 採る（テキスト末尾が `00 04 .. ..` のときに仕様形が誤って通るため）。
-        let spec_form = parse_user_data_entries(payload, true);
-        let length_form = parse_user_data_entries(payload, false);
+        let max_entries = MAX_TAGS_PER_BLOCK + 1;
+        let spec_form = parse_user_data_entries(payload, true, max_entries);
+        let length_form = parse_user_data_entries(payload, false, max_entries);
         let entries = match (spec_form, length_form) {
-            (Some(spec), Some(length)) => {
+            (Some((spec, spec_truncated)), Some((length, length_truncated))) => {
                 let spec_has_empty = spec.iter().any(|(_, text)| text.is_empty());
                 let length_has_empty = length.iter().any(|(_, text)| text.is_empty());
                 if spec_has_empty && !length_has_empty {
-                    Some(length)
+                    Some((length, length_truncated))
                 } else {
-                    Some(spec)
+                    Some((spec, spec_truncated))
                 }
             }
-            (Some(spec), None) => Some(spec),
-            (None, Some(length)) => Some(length),
+            (Some((spec, truncated)), None) => Some((spec, truncated)),
+            (None, Some((length, truncated))) => Some((length, truncated)),
             (None, None) => None,
         };
-        if let Some(entries) = entries {
+        if let Some((entries, truncated)) = entries {
             for (language, text) in entries {
                 if text.is_empty() {
                     continue;
                 }
                 self.emit_legacy_entry(key, language, text);
+            }
+            if truncated {
+                // 生成を打ち切った分があるため上限打ち切りとして未完を立てる。
+                self.mark(ScanIncompleteReason::LimitReached);
             }
             return;
         }
@@ -850,10 +857,18 @@ fn decode_fullbox_text(payload: &[u8]) -> Option<String> {
 fn parse_user_data_entries(
     payload: &[u8],
     include_header: bool,
-) -> Option<Vec<(u16, &[u8])>> {
+    max_entries: usize,
+) -> Option<(Vec<(u16, &[u8])>, bool)> {
     let mut entries = Vec::new();
     let mut cursor = 0usize;
-    while cursor < payload.len() {
+    loop {
+        if cursor >= payload.len() {
+            return Some((entries, false));
+        }
+        if entries.len() >= max_entries {
+            // 上限件数に達した。以降の解析は打ち切る（block 上限で未完になる）。
+            return Some((entries, true));
+        }
         let header = payload.get(cursor..cursor.checked_add(4)?)?;
         let size = usize::from(u16::from_be_bytes([header[0], header[1]]));
         let language = u16::from_be_bytes([header[2], header[3]]);
@@ -870,7 +885,6 @@ fn parse_user_data_entries(
         entries.push((language, text));
         cursor += 4 + text_len;
     }
-    Some(entries)
 }
 
 /// 旧式テキストの復号。言語コードで方式を決める。
@@ -1934,9 +1948,12 @@ mod tests {
     #[test]
     fn total_record_limit_exactly_completes() {
         let mut children = vec![keys_atom(&["prompt"])];
-        for _ in 0..4 {
+        for block in 0..4 {
             let items: Vec<Vec<u8>> = (0..4096)
-                .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
+                .map(|index| {
+                    let value = format!("v{}", block * 4096 + index);
+                    mdta_item(1, vec![data_atom(1, value.as_bytes())])
+                })
                 .collect();
             children.push(ilst(items));
         }
@@ -1946,6 +1963,89 @@ mod tests {
         );
         let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
+        assert_eq!(bodies(&scan)[0], "v0");
+        assert_eq!(bodies(&scan)[4095], "v4095");
+        assert_eq!(bodies(&scan)[8192], "v8192");
+        assert_eq!(bodies(&scan)[16383], "v16383");
+    }
+
+    #[test]
+    fn ilst_unresolvable_item_with_many_data_is_not_limit_reached() {
+        let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
+        let file = mdta_file(
+            &["prompt"],
+            vec![named_item(&[0u8; 4], datas)],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+        assert_ne!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_broken_freeform_with_many_data_is_unresolved() {
+        let mut datas = Vec::new();
+        for _ in 0..4097 {
+            datas.extend_from_slice(&data_atom(1, b"v"));
+        }
+        let item = atom(b"----", &datas);
+        let file = mdta_file(&["prompt"], vec![item]);
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+        assert_ne!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_multi_item_record_limit_is_reported_incomplete() {
+        let items: Vec<Vec<u8>> = (0..4097)
+            .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
+            .collect();
+        let file = mdta_file(&["prompt"], items);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn keys_at_the_limit_are_read() {
+        let keys: Vec<String> = (0..4096).map(|index| format!("key{index}")).collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let items = vec![mdta_item(4096, vec![data_atom(1, b"last")])];
+        let file = mdta_file(&key_refs, items);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["last"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn legacy_udta_block_limit_is_per_atom() {
+        let build_payload = |base: usize| -> Vec<u8> {
+            let mut payload = Vec::new();
+            for index in 0..3000 {
+                let text = format!("v{}", base + index);
+                let size = (text.len() + 4) as u16;
+                payload.extend_from_slice(&size.to_be_bytes());
+                payload.extend_from_slice(&0x55C4u16.to_be_bytes());
+                payload.extend_from_slice(text.as_bytes());
+            }
+            payload
+        };
+        let udta = [
+            atom(b"\xA9cmt", &build_payload(0)),
+            atom(b"\xA9des", &build_payload(3000)),
+        ]
+        .concat();
+        let file = mp4(b"qt  ", vec![atom(b"moov", &atom(b"udta", &udta))]);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 6000);
         assert_eq!(scan.incomplete, None);
     }
 

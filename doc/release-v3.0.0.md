@@ -112,8 +112,9 @@ RIFF 8、ヘッダ辿りの歩数 1,000,000、フォールバックの候補試�
   - 超過側: 各ブロック上限の一部（ISOBMFF meta / ilst、ID3、WAV bext / INFO、Matroska Tags、
     Vorbis comment）、タグ件数・レコード総数、入れ子の深さ、ヘッダ歩数、フォールバック候補
     16 件、Ogg パケット（超過ストリームを打ち切り後続ストリームは保持）。
-  - 未固定の範囲: バイトちょうど側は Matroska Tags・INFO リスト・旧式 udta・Vorbis comment
-    では未テスト、歩数ちょうど側は ISOBMFF / Matroska / RIFF / GIF では未テストです。
+  - 未固定の範囲: バイトちょうど側は Matroska Tags・RIFF INFO・旧式 udta・Vorbis comment・
+    GIF コメントでは未テスト、歩数ちょうど側は ISOBMFF / Matroska / RIFF / GIF では未テスト、
+    後続保持は Matroska Tags 超過・RIFF INFO 超過では未テストです。
     GIF のレコード総数上限はコメント件数上限（4096）のため到達せず、Vorbis comment の単一
     タグ値上限はブロック上限（64 MB）のため到達せず、RIFF の入れ子の深さ上限は LIST INFO の
     1段のみのため該当しません。

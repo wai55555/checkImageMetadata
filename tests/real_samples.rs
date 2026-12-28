@@ -15,10 +15,12 @@ use fast_meta::{
 use std::path::PathBuf;
 
 const LAVF: &str = "Lavf63.1.102";
-const VIDEO_NODES: [&str; 3] = ["CreateVideo", "EmptyImage", "SaveVideo"];
-const VIDEO_IDS: [&str; 3] = ["1", "2", "3"];
-const AUDIO_NODES: [&str; 2] = ["EmptyAudio", "SaveAudioAdvanced"];
-const AUDIO_IDS: [&str; 2] = ["1", "3"];
+const VIDEO_NODES: [(&str, &str); 3] = [
+    ("1", "EmptyImage"),
+    ("2", "CreateVideo"),
+    ("3", "SaveVideo"),
+];
+const AUDIO_NODES: [(&str, &str); 2] = [("1", "EmptyAudio"), ("3", "SaveAudioAdvanced")];
 
 /// フィクスチャの来歴（サイズと CRC32）。SHA-256 は README の手動照合用。
 const FIXTURE_FILES: [(&str, usize, u32); 9] = [
@@ -122,35 +124,34 @@ impl Scanned {
 
 }
 
-fn assert_prompt_graph(body: &str, expected_classes: &[&str], expected_ids: &[&str]) {
+fn expected_map(expected: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    expected
+        .iter()
+        .map(|(id, class)| ((*id).to_owned(), (*class).to_owned()))
+        .collect()
+}
+
+fn assert_prompt_graph(body: &str, expected: &[(&str, &str)]) {
     let value: serde_json::Value = serde_json::from_str(body).expect("prompt is valid JSON");
     let nodes = value.as_object().expect("prompt is an object");
-    let mut classes: Vec<&str> = Vec::new();
-    let mut ids: Vec<&str> = nodes.keys().map(String::as_str).collect();
-    for node in nodes.values() {
+    let mut actual: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (id, node) in nodes {
         let node = node.as_object().expect("prompt node is an object");
-        classes.push(
-            node.get("class_type")
-                .and_then(|value| value.as_str())
-                .expect("prompt node has class_type"),
-        );
+        let class = node
+            .get("class_type")
+            .and_then(|value| value.as_str())
+            .expect("prompt node has class_type");
         let inputs = node
             .get("inputs")
             .and_then(|value| value.as_object())
             .expect("prompt node has inputs object");
         assert!(!inputs.is_empty(), "prompt node has inputs");
+        actual.insert(id.clone(), class.to_owned());
     }
-    classes.sort_unstable();
-    let mut expected = expected_classes.to_vec();
-    expected.sort_unstable();
-    assert_eq!(classes, expected);
-    ids.sort_unstable();
-    let mut expected_id_list = expected_ids.to_vec();
-    expected_id_list.sort_unstable();
-    assert_eq!(ids, expected_id_list);
+    assert_eq!(actual, expected_map(expected));
 }
 
-fn assert_workflow_graph(body: &str, expected_classes: &[&str], expected_links: usize) {
+fn assert_workflow_graph(body: &str, expected: &[(&str, &str)], expected_links: usize) {
     let value: serde_json::Value = serde_json::from_str(body).expect("workflow is valid JSON");
     let workflow = value.as_object().expect("workflow is an object");
     for field in ["last_link_id", "last_node_id", "links", "nodes", "version"] {
@@ -172,19 +173,20 @@ fn assert_workflow_graph(body: &str, expected_classes: &[&str], expected_links: 
         .get("nodes")
         .and_then(|value| value.as_array())
         .expect("workflow has nodes array");
-    let mut types: Vec<&str> = Vec::new();
+    let mut actual: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for node in nodes {
         let node = node.as_object().expect("workflow node is an object");
-        types.push(
-            node.get("type")
-                .and_then(|value| value.as_str())
-                .expect("workflow node has type"),
-        );
+        let id = node
+            .get("id")
+            .and_then(|value| value.as_u64())
+            .expect("workflow node has id");
+        let node_type = node
+            .get("type")
+            .and_then(|value| value.as_str())
+            .expect("workflow node has type");
+        actual.insert(id.to_string(), node_type.to_owned());
     }
-    types.sort_unstable();
-    let mut expected = expected_classes.to_vec();
-    expected.sort_unstable();
-    assert_eq!(types, expected);
+    assert_eq!(actual, expected_map(expected));
     let links = workflow
         .get("links")
         .and_then(|value| value.as_array())
@@ -207,7 +209,7 @@ fn golden_savevideo_mp4_real_sample_keeps_prompt_and_workflow() {
     let prompt = scan.assert_record(1, "prompt", "prompt", None);
     let encoder = scan.assert_record(2, "Encoder", "encoder", None);
     assert_workflow_graph(workflow, &VIDEO_NODES, 0);
-    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
+    assert_prompt_graph(prompt, &VIDEO_NODES);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
     assert_eq!(role_of("encoder"), AvKeyRole::Ancillary);
@@ -226,7 +228,7 @@ fn golden_savevideo_mov_real_sample_keeps_prompt_and_workflow() {
     let prompt = scan.assert_record(1, "prompt", "prompt", None);
     let encoder = scan.assert_record(2, "Encoder", "encoder", None);
     assert_workflow_graph(workflow, &VIDEO_NODES, 0);
-    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
+    assert_prompt_graph(prompt, &VIDEO_NODES);
     assert_eq!(encoder, LAVF);
 }
 
@@ -241,7 +243,7 @@ fn realsample_savevideo_mp4_without_extra_pnginfo_has_prompt_only() {
     assert_eq!(scan.keywords_in_order(), ["prompt", "encoder"]);
     let prompt = scan.assert_record(0, "prompt", "prompt", None);
     let encoder = scan.assert_record(1, "Encoder", "encoder", None);
-    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
+    assert_prompt_graph(prompt, &VIDEO_NODES);
     assert_eq!(encoder, LAVF);
 }
 
@@ -282,7 +284,7 @@ fn assert_matroska_video_sample(name: &str, format: Format) {
         Some("origin=segment-info"),
     );
     assert_workflow_graph(workflow, &VIDEO_NODES, 0);
-    assert_prompt_graph(prompt, &VIDEO_NODES, &VIDEO_IDS);
+    assert_prompt_graph(prompt, &VIDEO_NODES);
     assert_eq!(encoder, LAVF);
     assert_eq!(duration, "00:00:01.000000000");
     assert_eq!(muxing, LAVF);
@@ -314,7 +316,7 @@ fn golden_saveaudioadvanced_mp3_real_sample_keeps_txxx_prompt_and_workflow() {
     let prompt = scan.assert_record(0, "prompt", "prompt", None);
     let workflow = scan.assert_record(1, "workflow", "workflow", None);
     let encoder = scan.assert_record(2, "Encoder", "TSSE", None);
-    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
+    assert_prompt_graph(prompt, &AUDIO_NODES);
     assert_workflow_graph(workflow, &AUDIO_NODES, 0);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
@@ -337,7 +339,7 @@ fn golden_saveaudioadvanced_flac_real_sample_keeps_prompt_and_workflow() {
     let workflow = scan.assert_record(2, "workflow", "workflow", None);
     let encoder = scan.assert_record(3, "Encoder", "encoder", None);
     assert_eq!(vendor, LAVF);
-    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
+    assert_prompt_graph(prompt, &AUDIO_NODES);
     assert_workflow_graph(workflow, &AUDIO_NODES, 0);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
@@ -361,7 +363,7 @@ fn golden_saveaudioadvanced_opus_real_sample_keeps_stream_level_prompt_and_workf
     let workflow = scan.assert_record(2, "workflow", "workflow", Some("stream=0"));
     let encoder = scan.assert_record(3, "Encoder", "encoder", Some("stream=0"));
     assert_eq!(vendor, LAVF);
-    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
+    assert_prompt_graph(prompt, &AUDIO_NODES);
     assert_workflow_graph(workflow, &AUDIO_NODES, 0);
     assert_eq!(encoder, LAVF);
     assert_generation_keywords("prompt", "workflow");
@@ -380,7 +382,7 @@ fn realsample_saveaudioadvanced_opus_without_extra_pnginfo_has_prompt_only() {
     let prompt = scan.assert_record(1, "prompt", "prompt", Some("stream=0"));
     let encoder = scan.assert_record(2, "Encoder", "encoder", Some("stream=0"));
     assert_eq!(vendor, LAVF);
-    assert_prompt_graph(prompt, &AUDIO_NODES, &AUDIO_IDS);
+    assert_prompt_graph(prompt, &AUDIO_NODES);
     assert_eq!(encoder, LAVF);
 }
 
@@ -398,5 +400,38 @@ fn fixture_files_match_recorded_size_and_crc32() {
         let bytes = std::fs::read(fixture_path(name)).expect("read fixture");
         assert_eq!(bytes.len(), expected_len, "size of {name}");
         assert_eq!(crc32fast::hash(&bytes), expected_crc, "crc32 of {name}");
+    }
+}
+
+#[test]
+fn fixture_directory_and_readme_match_the_recorded_table() {
+    let directory = fixture_path("");
+    let mut names: Vec<String> = std::fs::read_dir(&directory)
+        .expect("read fixture directory")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "README.md")
+        .collect();
+    names.sort();
+    let mut expected_names: Vec<String> = FIXTURE_FILES
+        .iter()
+        .map(|(name, _, _)| (*name).to_owned())
+        .collect();
+    expected_names.sort();
+    assert_eq!(names, expected_names);
+
+    let readme = std::fs::read_to_string(directory.join("README.md")).expect("read fixture README");
+    for (name, expected_len, expected_crc) in FIXTURE_FILES {
+        let prefix = format!("| `{name}`");
+        let line = readme
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("README row for {name}"));
+        let columns: Vec<&str> = line.split(" | ").collect();
+        let expected_len_text = expected_len.to_string();
+        let expected_crc_text = format!("0x{expected_crc:08x}");
+        assert_eq!(columns.get(2).map(|value| value.trim()), Some(expected_len_text.as_str()), "README size for {name}");
+        assert_eq!(columns.get(3).map(|value| value.trim()), Some(expected_crc_text.as_str()), "README crc32 for {name}");
     }
 }

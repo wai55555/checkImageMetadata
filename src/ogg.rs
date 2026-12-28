@@ -635,8 +635,16 @@ mod tests {
         feed_packet(&mut walker, 0x3000, 0x02, &head);
         feed_packet(&mut walker, 0x3000, 0x00, &packet);
         assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
+        // 上限超過したストリームは done になり、同シリアルの後続パケットを読まない。
+        assert!(walker.streams[0].1.done);
+        let skipped = opus_tags("vendor-skip", &["prompt=skipped"]);
+        feed_packet(&mut walker, 0x3000, 0x00, &skipped);
+        assert!(walker
+            .records
+            .iter()
+            .all(|record| record.body.as_ref() != "skipped"));
 
-        // 上限超過したストリームの後続は打ち切るが、別ストリームは読む。
+        // 別ストリームは読む。
         let head2 = opus_head();
         feed_packet(&mut walker, 0x4000, 0x02, &head2);
         let tags = opus_tags("vendor2", &["prompt=kept"]);
