@@ -378,17 +378,14 @@ fn walk_frames(
         };
         cursor = frame.end;
         frames += 1;
-        // 残り枠 + 1 件までしか生成させない（複数値フレームでも上限超過を検出でき、
-        // 上限を超えるレコードを大量に生成しない）。
+        // 残り枠までしか生成・課金しない（超過は truncated フラグで検出し、
+        // 破棄するレコードの複製や予算消費を行わない）。
         let remaining = MAX_RECORDS_PER_BLOCK - records.len();
-        let (frame_records, frame_reason) =
-            frame_records(&frame, major, unsync_frame, remaining + 1, budget);
+        let (frame_records, frame_reason, count_truncated) =
+            frame_records(&frame, major, unsync_frame, remaining, budget);
         frame_incomplete = merge_incomplete(frame_incomplete, frame_reason);
-        let overflow = frame_records.len() > remaining;
-        for record in frame_records.into_iter().take(remaining) {
-            records.push(record);
-        }
-        if overflow {
+        records.extend(frame_records);
+        if count_truncated {
             return WalkOutcome {
                 frames,
                 end: cursor,
@@ -548,7 +545,11 @@ fn budgeted_presence(
     tokens: DetailTokens,
     budget: &mut CloneBudget,
     reason: Option<ScanIncompleteReason>,
-) -> (Vec<RecordView<'static>>, Option<ScanIncompleteReason>) {
+    max_values: usize,
+) -> (Vec<RecordView<'static>>, Option<ScanIncompleteReason>, bool) {
+    if max_values == 0 {
+        return (Vec::new(), reason, true);
+    }
     let cost = "ID3v2 Frame"
         .len()
         .saturating_add(keyword.len())
@@ -557,11 +558,13 @@ fn budgeted_presence(
         (
             vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
             reason,
+            false,
         )
     } else {
         (
             Vec::new(),
             merge_incomplete(reason, Some(ScanIncompleteReason::LimitReached)),
+            false,
         )
     }
 }
@@ -575,7 +578,7 @@ fn frame_records(
     unsync_frame: bool,
     max_values: usize,
     budget: &mut CloneBudget,
-) -> (Vec<RecordView<'static>>, Option<ScanIncompleteReason>) {
+) -> (Vec<RecordView<'static>>, Option<ScanIncompleteReason>, bool) {
     let id = normalized_id(frame.id);
     let keyword = frame_keyword(frame.id);
     let mut tokens = DetailTokens::new();
@@ -606,7 +609,7 @@ fn frame_records(
             }
         }
         tokens.push_number("bytes", frame.data.len() as u64);
-        return budgeted_presence(keyword, tokens, budget, reason);
+        return budgeted_presence(keyword, tokens, budget, reason, max_values);
     }
     let compressed = match major {
         3 => frame.format_flags & 0x80 != 0,
@@ -635,6 +638,7 @@ fn frame_records(
                 tokens,
                 budget,
                 fields_incomplete.or(Some(ScanIncompleteReason::LimitReached)),
+                max_values,
             );
         }
         match inflate_frame(payload_slice, limit) {
@@ -650,6 +654,7 @@ fn frame_records(
                     tokens,
                     budget,
                     fields_incomplete.or(Some(ScanIncompleteReason::LimitReached)),
+                    max_values,
                 );
             }
             Err(InflateError::InvalidData) => {
@@ -660,6 +665,7 @@ fn frame_records(
                     tokens,
                     budget,
                     fields_incomplete.or(Some(ScanIncompleteReason::StructureUnresolved)),
+                    max_values,
                 );
             }
         }
@@ -667,7 +673,11 @@ fn frame_records(
         payload_slice
     };
 
-    let decoded = decode_body(id, data, major, max_values);
+    if max_values == 0 {
+        // ブロック件数上限で追加できない。本文の復号は行わず上限超過だけを伝える。
+        return (Vec::new(), fields_incomplete, true);
+    }
+    let (decoded, decode_truncated) = decode_body(id, data, major, max_values);
     let mut all = DetailTokens::new();
     all.extend(tokens);
     if let Some(extra) = decoded.tokens {
@@ -681,12 +691,12 @@ fn frame_records(
         .len()
         .saturating_add(keyword.len())
         .saturating_add(all.byte_len());
-    let mut key_truncated = false;
+    let mut budget_truncated = false;
     let mut records = Vec::new();
     for body in decoded.bodies {
-        // ブロック全体の複製予算（label/keyword と detail トークンを算入）。
+        // ファイル内 ID3 タグ全体の複製予算（label/keyword と detail トークンを算入）。
         if !budget.try_charge(per_record_cost) {
-            key_truncated = true;
+            budget_truncated = true;
             break;
         }
         records.push(record_for_owned(
@@ -696,12 +706,12 @@ fn frame_records(
             all.clone(),
         ));
     }
-    let reason = fields_incomplete.or(if key_truncated {
+    let reason = fields_incomplete.or(if budget_truncated {
         Some(ScanIncompleteReason::LimitReached)
     } else {
         None
     });
-    (records, reason)
+    (records, reason, decode_truncated)
 }
 
 /// 復号した1フレーム分。
@@ -712,33 +722,43 @@ struct Decoded {
     /// フレーム ID ではなくキー名を持つフレーム（TXXX / WXXX）のキー。
     keyword: Option<String>,
     tokens: Option<DetailTokens>,
+    /// 値が上限を超えて打ち切られたか。
+    truncated: bool,
 }
 
-fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decoded {
+fn decode_body(
+    id: [u8; 4],
+    data: &[u8],
+    major: u8,
+    max_values: usize,
+) -> (Decoded, bool) {
     let binary = |tokens: DetailTokens| Decoded {
         label: "ID3v2 Frame".to_owned(),
         bodies: vec![String::new()],
         keyword: None,
         tokens: Some(tokens),
+        truncated: false,
     };
     let Some(&encoding) = data.first() else {
         let mut tokens = DetailTokens::new();
         tokens.push_number("bytes", data.len() as u64);
-        return binary(tokens);
+        return (binary(tokens), false);
     };
     let rest = data.get(1..).unwrap_or_default();
-    match &id {
+    let decoded = match &id {
         b"TXXX" => {
             let (description, value) = split_nul(rest, encoding);
             let description = decode_with(description, encoding);
             let value = decode_with(value, encoding);
             let label = av_keys::lookup(&description)
                 .map_or_else(|| description.clone(), |entry| entry.label.to_owned());
+            let (bodies, truncated) = split_values(&value, max_values);
             Decoded {
                 label,
-                bodies: split_values(&value, max_values),
+                bodies,
                 keyword: Some(description),
                 tokens: None,
+                truncated,
             }
         }
         b"WXXX" => {
@@ -753,6 +773,7 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decode
                 bodies: vec![latin1(url)],
                 keyword: Some(description),
                 tokens: None,
+                truncated: false,
             }
         }
         b"COMM" | b"USLT" => {
@@ -777,6 +798,7 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decode
                 bodies: vec![value],
                 keyword: None,
                 tokens: Some(tokens),
+                truncated: false,
             }
         }
         b"PRIV" => {
@@ -789,6 +811,7 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decode
                 bodies: vec![String::new()],
                 keyword: None,
                 tokens: Some(tokens),
+                truncated: false,
             }
         }
         b"APIC" | b"GEOB" => {
@@ -799,22 +822,24 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decode
                 bodies: vec![String::new()],
                 keyword: None,
                 tokens: Some(tokens),
+                truncated: false,
             }
         }
         _ if id[0] == b'T' => {
             // テキストフレーム。先頭のエンコーディングバイトで復号する。
             let body = decode_with(rest, encoding);
-            let bodies = if major == 4 {
+            let (bodies, truncated) = if major == 4 {
                 // 2.4 の複数値（NUL 区切り）は値ごとに別レコードにする。
                 split_values(&body, max_values)
             } else {
-                vec![body.trim_end_matches('\0').to_owned()]
+                (vec![body.trim_end_matches('\0').to_owned()], false)
             };
             Decoded {
                 label: frame_label(id),
                 bodies,
                 keyword: None,
                 tokens: None,
+                truncated,
             }
         }
         _ if id[0] == b'W' => {
@@ -824,6 +849,7 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decode
                 bodies: vec![latin1(data)],
                 keyword: None,
                 tokens: None,
+                truncated: false,
             }
         }
         _ => {
@@ -831,26 +857,32 @@ fn decode_body(id: [u8; 4], data: &[u8], major: u8, max_values: usize) -> Decode
             tokens.push_number("bytes", data.len() as u64);
             binary(tokens)
         }
-    }
+    };
+    let truncated = decoded.truncated;
+    (decoded, truncated)
 }
 
 /// NUL 区切りの複数値を分ける。空の値だけの場合は空文字1件を返す。
 ///
-/// 生成は `max_values` 件で打ち切る（上限判定用に残り枠 + 1 件まで渡される）。
-/// 値を全件生成してから上限判定すると、圧縮フレーム 1 個で大量のレコードを
-/// 一時生成してしまうため。
-fn split_values(body: &str, max_values: usize) -> Vec<String> {
-    let values: Vec<String> = body
-        .split('\0')
-        .filter(|value| !value.is_empty())
-        .take(max_values)
-        .map(str::to_owned)
-        .collect();
-    if values.is_empty() {
-        vec![String::new()]
-    } else {
-        values
+/// 生成は `max_values` 件で打ち切り、超過があるかを返す。値を全件生成してから
+/// 上限判定すると、圧縮フレーム 1 個で大量のレコードを一時生成してしまうため。
+fn split_values(body: &str, max_values: usize) -> (Vec<String>, bool) {
+    let mut values = Vec::new();
+    let mut truncated = false;
+    for part in body.split('\0').filter(|value| !value.is_empty()) {
+        if values.len() >= max_values {
+            truncated = true;
+            break;
+        }
+        values.push(part.to_owned());
     }
+    if values.is_empty() {
+        if truncated || max_values == 0 {
+            return (Vec::new(), true);
+        }
+        return (vec![String::new()], false);
+    }
+    (values, truncated)
 }
 
 fn record_for(
@@ -1000,9 +1032,12 @@ fn split_nul(data: &[u8], encoding: u8) -> (&[u8], &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_mpeg_audio, scan, scan_mp3, split_values, tag_len, Id3Scan, MAX_TAG_BYTES, MAX_VALUE_BYTES};
+    use super::{
+        looks_like_mpeg_audio, scan, scan_mp3, scan_with_budget, split_values, tag_len, Id3Scan,
+        MAX_TAG_BYTES, MAX_VALUE_BYTES,
+    };
     use crate::extract::ScanIncompleteReason;
-    use crate::record::Source;
+    use crate::record::{CloneBudget, Source};
     use std::io::Write;
 
     fn synchsafe(value: usize) -> [u8; 4] {
@@ -1796,9 +1831,20 @@ mod tests {
 
     #[test]
     fn split_values_stops_at_the_given_limit() {
-        assert_eq!(split_values("a\0b\0c\0d", 3), ["a", "b", "c"]);
-        assert_eq!(split_values("a\0b", 1), ["a"]);
-        assert_eq!(split_values("", 3), [""]);
+        assert_eq!(
+            split_values("a\0b\0c\0d", 3),
+            (vec!["a".to_owned(), "b".to_owned(), "c".to_owned()], true)
+        );
+        assert_eq!(
+            split_values("a\0b", 1),
+            (vec!["a".to_owned()], true)
+        );
+        assert_eq!(
+            split_values("", 3),
+            (vec![String::new()], false)
+        );
+        assert_eq!(split_values("a", 1), (vec!["a".to_owned()], false));
+        assert_eq!(split_values("a", 0), (Vec::new(), true));
     }
 
     #[test]
@@ -1893,9 +1939,49 @@ mod tests {
     }
 
     #[test]
+    fn overflow_frame_does_not_charge_budget_for_discarded_records() {
+        let description = "d".repeat(2 * 1024 * 1024);
+        let build = |values: usize| {
+            let mut payload = vec![0x00u8];
+            payload.extend_from_slice(description.as_bytes());
+            payload.push(0x00);
+            for index in 0..values {
+                if index > 0 {
+                    payload.push(0x00);
+                }
+                payload.push(b'v');
+            }
+            frame_v23(b"TXXX", 0, &payload)
+        };
+        let mut first_frames = Vec::new();
+        for _ in 0..4095 {
+            first_frames.extend_from_slice(&frame_v23(b"TIT2", 0, &text(3, b"a")));
+        }
+        // 残り枠 1 に対し値 2 件。2 件目は破棄され、予算を消費しない。
+        first_frames.extend_from_slice(&build(2));
+        let first = tag(3, 0, &first_frames);
+        let second = tag(3, 0, &build(15));
+
+        let mut budget = CloneBudget::new();
+        let first_scan = scan_with_budget(&first, &mut budget);
+        assert_eq!(first_scan.records.len(), 4096);
+        assert_eq!(
+            first_scan.incomplete,
+            Some(ScanIncompleteReason::LimitReached)
+        );
+        let second_scan = scan_with_budget(&second, &mut budget);
+        // 破棄分（4 MiB）を課金しないため 14 件取れる（課金すると 13 件になる）。
+        assert_eq!(second_scan.records.len(), 14);
+        assert_eq!(
+            second_scan.incomplete,
+            Some(ScanIncompleteReason::LimitReached)
+        );
+    }
+
+    #[test]
     fn txxx_key_clone_budget_is_block_wide_across_compressed_frames() {
         // description 8 MiB（label+keyword で 16 MiB/レコード）＋値 2 件の圧縮 TXXX を 4 個。
-        // 予算 64 MiB はブロック全体で数えるため、2 フレーム分（4 レコード）で打ち切る。
+        // 予算 64 MiB はファイル内タグ全体で数え、detail トークンも算入するため 3 件で打ち切る。
         let description = "d".repeat(8 * 1024 * 1024);
         let mut decompressed = vec![0x00u8];
         decompressed.extend_from_slice(description.as_bytes());

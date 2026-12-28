@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use crate::av_keys;
 use crate::extract::{Format, ScanIncompleteReason};
-use crate::record::{self, CloneBudget, DetailTokens, RecordView, Source};
+use crate::record::{self, sanitized_len_and_changed, CloneBudget, DetailTokens, RecordView, Source};
 
 /// メタデータブロック1個の上限（`Tags` 要素全体）。§6.4.0。
 const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
@@ -304,8 +304,8 @@ struct Walker<'a> {
     /// 解析済み `Tags` 要素の開始位置（SeekHead ジャンプとの二重読み防止）。
     parsed_tags: Vec<usize>,
     segment_data_start: usize,
-    /// 現在の `Tags` 要素内でレコード複製（label/keyword/detail トークン）に使う予算。
-    tag_clone_budget: CloneBudget,
+    /// 同一ファイル内の全 `Tags` 要素で共有するレコード複製予算。
+    clone_budget: CloneBudget,
 }
 
 impl<'a> Walker<'a> {
@@ -320,7 +320,7 @@ impl<'a> Walker<'a> {
             parsed_tags: Vec::new(),
             segment_data_start: 0,
             segment_data_end: 0,
-            tag_clone_budget: CloneBudget::new(),
+            clone_budget: CloneBudget::new(),
         }
     }
 
@@ -617,7 +617,6 @@ impl<'a> Walker<'a> {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
-        self.tag_clone_budget = CloneBudget::new();
         let mut cursor = start;
         let mut emitted = 0usize;
         while cursor < end {
@@ -821,7 +820,54 @@ impl<'a> Walker<'a> {
         target: &TargetInfo,
         emitted: &mut usize,
     ) {
+        if *emitted >= MAX_TAGS_PER_BLOCK {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
+        // 複製・復号の前に長さからコストを計算して予算判定する。
         let entry = av_keys::lookup_ignore_ascii_case(name);
+        let label_len = entry.map_or(name.len(), |entry| entry.label.len());
+        let mut token_count = 0usize;
+        let mut token_sum = 0usize;
+        let mut sanitized = false;
+        match target {
+            TargetInfo::Type(value) => {
+                let (len, changed) = sanitized_len_and_changed(value);
+                token_count += 1;
+                token_sum = token_sum.saturating_add("target-type=".len() + len);
+                sanitized |= changed;
+            }
+            TargetInfo::Value(value) => {
+                token_count += 1;
+                token_sum = token_sum
+                    .saturating_add(format!("target-type-value={value}").len());
+            }
+            TargetInfo::None => {}
+        }
+        if text.is_none() {
+            token_count += 1;
+            token_sum = token_sum
+                .saturating_add(format!("bytes={}", binary_len.unwrap_or(0)).len());
+        }
+        if sanitized {
+            token_count += 1;
+            token_sum = token_sum.saturating_add("sanitized".len());
+        }
+        let detail_cost = token_sum.saturating_add(token_count.saturating_sub(1));
+        let mut clone_cost = label_len
+            .saturating_add(name.len())
+            .saturating_add(detail_cost);
+        if self.unproven {
+            clone_cost = clone_cost.saturating_add(if detail_cost > 0 {
+                record::AV_FALLBACK_UNPROVEN.len() + 1
+            } else {
+                record::AV_FALLBACK_UNPROVEN.len()
+            });
+        }
+        if !self.clone_budget.try_charge(clone_cost) {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
         let label = entry.map_or(name, |entry| entry.label).to_owned();
         let mut tokens = DetailTokens::new();
         match target {
@@ -837,14 +883,6 @@ impl<'a> Walker<'a> {
                 String::new()
             }
         };
-        let clone_cost = label
-            .len()
-            .saturating_add(name.len())
-            .saturating_add(tokens.byte_len());
-        if *emitted >= MAX_TAGS_PER_BLOCK || !self.tag_clone_budget.try_charge(clone_cost) {
-            self.mark(ScanIncompleteReason::LimitReached);
-            return;
-        }
         *emitted += 1;
         self.push_record(RecordView {
             source: Source::MatroskaTag,
@@ -1784,6 +1822,82 @@ mod tests {
             .detail
             .as_deref()
             .is_some_and(|detail| detail.starts_with("target-type=")));
+    }
+
+    #[test]
+    fn tag_structure_validation_precedes_record_emission() {
+        let mut tag_payload = Vec::new();
+        for index in 0..4096 {
+            tag_payload.extend_from_slice(&simple_tag("K", &format!("v{index}")));
+        }
+        // Matroska は Tag 全体を2走査で構造検証してから発行するため、4096 件後の
+        // 壊れた要素も構造未解決として検出される。
+        tag_payload.extend_from_slice(&[0x67]);
+        let segment = tags(&tag(&tag_payload));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn clone_budget_first_exception_and_zero_cost() {
+        // 33 MiB の TargetType。1 件目は例外で保持し、2 件目で打ち切る。
+        let target_type = "T".repeat(33 * 1024 * 1024);
+        let mut payload = element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));
+        payload.extend_from_slice(&simple_tag("K", "v0"));
+        payload.extend_from_slice(&simple_tag("K", "v1"));
+        let segment = tags(&tag(&payload));
+        let first_scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&first_scan), ["v0"]);
+        assert_eq!(first_scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        // 空の名前は label/keyword とも 0 バイト（複製コスト 0）で完了する。
+        let mut payload = Vec::new();
+        for index in 0..3 {
+            payload.extend_from_slice(&simple_tag("", &format!("z{index}")));
+        }
+        let segment = tags(&tag(&payload));
+        let zero = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&zero), ["z0", "z1", "z2"]);
+        assert_eq!(zero.incomplete, None);
+        assert!(zero
+            .records
+            .iter()
+            .all(|record| record.keyword.as_deref() == Some("")));
+    }
+
+    #[test]
+    fn clone_budget_rejection_continues_with_zero_cost_tag() {
+        let target_type = "T".repeat(33 * 1024 * 1024);
+        let mut first = element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));
+        first.extend_from_slice(&simple_tag("K", "v0"));
+        first.extend_from_slice(&simple_tag("K", "v1"));
+        let second = simple_tag("", "zero");
+        let segment = tags(&[tag(&first), tag(&second)].concat());
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&scan), ["v0", "zero"]);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn clone_budget_is_shared_across_tags_elements() {
+        let target_type = "T".repeat(8 * 1024 * 1024);
+        let build_tags = || {
+            let mut payload =
+                element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));
+            for index in 0..10 {
+                payload.extend_from_slice(&simple_tag("K", &format!("v{index}")));
+            }
+            tags(&tag(&payload))
+        };
+        let segment = [build_tags(), build_tags()].concat();
+        let scan = scan(&webm(&segment)).expect("matroska");
+        // ファイル全体で 64 MiB の予算を共有するため 7 件で打ち切る。
+        assert_eq!(scan.records.len(), 7);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     #[test]

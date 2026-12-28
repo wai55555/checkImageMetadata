@@ -678,6 +678,48 @@ mod tests {
     }
 
     #[test]
+    fn byte_limit_stop_is_wired_to_stopped_by_limit() {
+        let mut file = packet_page(0x3000, 0x02, &[&opus_head()]);
+        let tags = opus_tags("vendor", &["prompt=a cat"]);
+        file.extend_from_slice(&packet_page(0x3000, 0x00, &[&tags]));
+        // 未完了ストリーム（OpusHead のみ）を残す。
+        file.extend_from_slice(&packet_page(0x4000, 0x02, &[&opus_head()]));
+        // 対象外ストリームのページで 64 MB を超えるまで埋める。
+        file.extend_from_slice(&packet_page(0x7777, 0x00, &[b"Speex header"]));
+        let chunk = vec![0u8; 255 * 200];
+        let lacing = vec![255u8; 200];
+        while file.len() <= MAX_SCAN_BYTES + chunk.len() {
+            file.extend_from_slice(&page(0x7777, 0x00, &lacing, &chunk));
+        }
+        let scan = scan(&file).expect("ogg");
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert_ne!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn record_limit_stop_is_wired_to_stopped_by_limit() {
+        let mut file = packet_page(0x9000, 0x02, &[&opus_head()]);
+        let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let tags = opus_tags("vendor", &refs);
+        for index in 0..4u32 {
+            let serial = 0x7000 + index;
+            file.extend_from_slice(&packet_page(serial, 0x02, &[&opus_head()]));
+            file.extend_from_slice(&packet_page(serial, 0x00, &[&tags]));
+        }
+        let scan = scan(&file).expect("ogg");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert_ne!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
     fn mark_priority_and_limit_stop_do_not_mark_unreached_streams_as_unresolved() {
         let mut walker = new_walker();
         walker.mark(ScanIncompleteReason::LimitReached);

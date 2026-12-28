@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 入れ子の深さ: ISOBMFF 16、EBML 16（RIFF は入れ子コンテナを読まないため該当なし）
 - ヘッダ辿りの歩数（atom / element / chunk）: 1,000,000 回
 - フォールバックの候補試行: 16 件
-- キー・detail 複製上限: ID3（同一ファイル内の複数タグ・チャンクで共有）、ISOBMFF `ilst`（ブロック単位）、Matroska `Tags`（ブロック単位）で label/keyword と detail トークンの複製総量を 64 MB（最初の 1 レコードは例外、複製コスト 0 は予算消費なし）
+- キー・detail 複製上限: ID3（同一ファイル内の複数タグ・チャンクで共有）、ISOBMFF `ilst`（同一 `meta` 内で共有）、Matroska `Tags`（同一ファイル内で共有）で label/keyword と detail トークンの複製総量を 64 MB（最初の 1 レコードは例外、複製コスト 0 は予算消費なし）
 - 未完理由の優先順位: `structure-unresolved` > `limit-reached` > `fallback-failed`
 - Ogg: 走査バイト数 64 MB、連結後のパケット 64 MB（ページ数の上限は設けない）
 - XMP パケットは上記のとおり 16 MB です

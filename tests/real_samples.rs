@@ -432,10 +432,20 @@ fn fixture_directory_and_readme_match_the_recorded_table() {
     let readme = std::fs::read_to_string(directory.join("README.md")).expect("read fixture README");
     let mut readme_names: Vec<String> = Vec::new();
     for line in readme.lines() {
+        if line.starts_with("| ファイル") || line.starts_with("|---") {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("| `") {
-            if let Some((name, _)) = rest.split_once('`') {
-                readme_names.push(name.to_owned());
-            }
+            let Some((name, tail)) = rest.split_once('`') else {
+                panic!("malformed README table row: {line}");
+            };
+            assert!(
+                tail.starts_with(" | "),
+                "README table row must use canonical column layout: {line}"
+            );
+            readme_names.push(name.to_owned());
+        } else if line.starts_with('|') {
+            panic!("non-canonical README table row: {line}");
         }
     }
     readme_names.sort();

@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use crate::av_keys;
 use crate::extract::{Format, ScanIncompleteReason};
-use crate::record::{self, CloneBudget, DetailTokens, RecordView, Source};
+use crate::record::{self, sanitized_len_and_changed, CloneBudget, DetailTokens, RecordView, Source};
 use crate::shift_jis;
 use crate::xmp;
 
@@ -208,28 +208,39 @@ fn read_atom(bytes: &[u8], offset: usize, parent_end: usize, top_level: bool) ->
     })
 }
 
-/// `push_decoded_value` がレコードごとに複製する detail トークンの総バイト数。
+/// `push_decoded_value` がレコードごとに複製する detail トークンの総バイト数
+/// （区切りの `;` と `sanitized` トークンを含む）。値の復号は行わず型だけで判定する。
 fn detail_token_cost(data: &DataValue, freetext_mean: Option<&str>) -> usize {
-    let mut cost = 0usize;
+    let mut token_count = 0usize;
+    let mut sum = 0usize;
+    let mut sanitized = false;
     if freetext_mean.is_some() {
-        cost = cost.saturating_add("origin=freeform".len());
+        token_count += 1;
+        sum += "origin=freeform".len();
     }
     if let Some(mean) = freetext_mean {
         if !mean.is_empty() {
-            cost = cost.saturating_add("namespace=".len() + mean.len());
+            let (len, changed) = sanitized_len_and_changed(mean);
+            token_count += 1;
+            sum += "namespace=".len() + len;
+            sanitized |= changed;
         }
     }
     if data.country != 0 || data.language != 0 {
-        cost = cost
-            .saturating_add(format!("country={}", data.country).len())
-            .saturating_add(format!("language={}", data.language).len());
+        token_count += 2;
+        sum += format!("country={}", data.country).len();
+        sum += format!("language={}", data.language).len();
     }
-    if decode_value(data.data_type, &data.value).is_none() {
-        cost = cost
-            .saturating_add(format!("data-type={}", data.data_type).len())
-            .saturating_add(format!("bytes={}", data.value.len()).len());
+    if !matches!(data.data_type, 0..=3) {
+        token_count += 2;
+        sum += format!("data-type={}", data.data_type).len();
+        sum += format!("bytes={}", data.value.len()).len();
     }
-    cost
+    if sanitized {
+        token_count += 1;
+        sum += "sanitized".len();
+    }
+    sum.saturating_add(token_count.saturating_sub(1))
 }
 
 #[derive(Clone, Copy)]
@@ -251,8 +262,8 @@ struct Walker<'a> {
     block_active: bool,
     /// 現在のブロックで発行したレコード数。
     block_records: usize,
-    /// ブロック内でレコードごとに複製する label/keyword/detail トークンの予算。
-    block_clone_budget: CloneBudget,
+    /// meta 内で共有するレコード複製（label/keyword/detail トークン）の予算。
+    meta_clone_budget: CloneBudget,
 }
 
 impl<'a> Walker<'a> {
@@ -266,7 +277,7 @@ impl<'a> Walker<'a> {
             keys: Vec::new(),
             block_active: false,
             block_records: 0,
-            block_clone_budget: CloneBudget::new(),
+            meta_clone_budget: CloneBudget::new(),
         }
     }
 
@@ -391,7 +402,10 @@ impl<'a> Walker<'a> {
     fn handle_meta(&mut self, atom: &Atom<'a>, depth: usize) {
         let saved_keys = std::mem::take(&mut self.keys);
         let saved_unproven = self.unproven;
+        let saved_clone_budget = self.meta_clone_budget;
+        self.meta_clone_budget = CloneBudget::new();
         self.handle_meta_inner(atom, depth);
+        self.meta_clone_budget = saved_clone_budget;
         self.unproven = saved_unproven;
         self.keys = saved_keys;
     }
@@ -507,14 +521,11 @@ impl<'a> Walker<'a> {
         let saved_unproven = self.unproven;
         let saved_block_active = self.block_active;
         let saved_block_records = self.block_records;
-        let saved_clone_budget = self.block_clone_budget;
         self.block_active = true;
         self.block_records = 0;
-        self.block_clone_budget = CloneBudget::new();
         self.handle_ilst_inner(atom);
         self.block_active = saved_block_active;
         self.block_records = saved_block_records;
-        self.block_clone_budget = saved_clone_budget;
         self.unproven = saved_unproven;
     }
 
@@ -653,7 +664,7 @@ impl<'a> Walker<'a> {
 
     /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
     /// 呼び出し側が項ごとに複数レコードを作る（§6.4.1）。
-    fn emit_value(&mut self, key: ItemKey, data: &DataValue, freetext_mean: Option<&str>) {
+    fn emit_value(&mut self, key: ItemKey, data: &DataValue, ffreetext_mean: Option<&str>) {
         if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
@@ -665,9 +676,18 @@ impl<'a> Walker<'a> {
             label
                 .len()
                 .saturating_add(keyword.len())
-                .saturating_add(detail_token_cost(data, freetext_mean))
+                .saturating_add(detail_token_cost(data, ffreetext_mean))
         };
-        if self.block_active && !self.block_clone_budget.try_charge(cost) {
+        let cost = if self.unproven {
+            cost.saturating_add(if cost > 0 {
+                record::AV_FALLBACK_UNPROVEN.len() + 1
+            } else {
+                record::AV_FALLBACK_UNPROVEN.len()
+            })
+        } else {
+            cost
+        };
+        if !self.meta_clone_budget.try_charge(cost) {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
@@ -677,10 +697,10 @@ impl<'a> Walker<'a> {
             let (label, keyword) = av_keys::label_and_keyword(normalized);
             (label.to_owned(), keyword.to_owned())
         };
-        self.push_decoded_value(label, keyword, data, freetext_mean);
+        self.push_decoded_value(label, keyword, data, ffreetext_mean);
     }
 
-    fn emit_value_named(&mut self, key_name: &str, data: &DataValue, freetext_mean: Option<&str>) {
+    fn emit_value_named(&mut self, key_name: &str, data: &DataValue, ffreetext_mean: Option<&str>) {
         if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
@@ -691,9 +711,18 @@ impl<'a> Walker<'a> {
             label
                 .len()
                 .saturating_add(keyword.len())
-                .saturating_add(detail_token_cost(data, freetext_mean))
+                .saturating_add(detail_token_cost(data, ffreetext_mean))
         };
-        if self.block_active && !self.block_clone_budget.try_charge(cost) {
+        let cost = if self.unproven {
+            cost.saturating_add(if cost > 0 {
+                record::AV_FALLBACK_UNPROVEN.len() + 1
+            } else {
+                record::AV_FALLBACK_UNPROVEN.len()
+            })
+        } else {
+            cost
+        };
+        if !self.meta_clone_budget.try_charge(cost) {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
@@ -702,7 +731,7 @@ impl<'a> Walker<'a> {
             let (label, keyword) = av_keys::label_and_keyword(normalized);
             (label.to_owned(), keyword.to_owned())
         };
-        self.push_decoded_value(label, keyword, data, freetext_mean);
+        self.push_decoded_value(label, keyword, data, ffreetext_mean);
     }
 
     fn push_decoded_value(
@@ -710,13 +739,13 @@ impl<'a> Walker<'a> {
         label: String,
         keyword: String,
         data: &DataValue,
-        freetext_mean: Option<&str>,
+        ffreetext_mean: Option<&str>,
     ) {
         let mut tokens = DetailTokens::new();
-        if freetext_mean.is_some() {
+        if ffreetext_mean.is_some() {
             tokens.push_token("origin=freeform");
         }
-        if let Some(mean) = freetext_mean {
+        if let Some(mean) = ffreetext_mean {
             if !mean.is_empty() {
                 tokens.push_value("namespace", mean);
             }
@@ -772,21 +801,7 @@ impl<'a> Walker<'a> {
         let max_records = MAX_TAGS_PER_BLOCK + 1;
         let spec_form = parse_user_data_entries(payload, true, max_records);
         let length_form = parse_user_data_entries(payload, false, max_records);
-        let entries = match (spec_form, length_form) {
-            (
-                Some((spec, spec_empty, spec_truncated)),
-                Some((length, length_empty, length_truncated)),
-            ) => {
-                if spec_empty && !length_empty {
-                    Some((length, length_truncated))
-                } else {
-                    Some((spec, spec_truncated))
-                }
-            }
-            (Some((spec, _, truncated)), None) => Some((spec, truncated)),
-            (None, Some((length, _, truncated))) => Some((length, truncated)),
-            (None, None) => None,
-        };
+        let entries = select_user_data_entries(spec_form, length_form);
         if let Some((entries, truncated)) = entries {
             for (language, text) in entries {
                 if text.is_empty() {
@@ -953,6 +968,42 @@ fn decode_fullbox_text(payload: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&payload[4..]).into_owned())
 }
 
+/// `parse_user_data_entries` の結果。`(空でないエントリ列, 空エントリを含むか, 上限で打ち切りか)`。
+type ParsedUserData<'a> = (Vec<(u16, &'a [u8])>, bool, bool);
+
+/// 仕様形と長さ形の解析結果から採用する形式を選ぶ。
+///
+/// 片方だけが打ち切られた場合は、打ち切られていない（最後まで検証できた）方を採る。
+/// どちらも同じ打ち切り状態なら、仕様形が空エントリを含み長さ形が含まない場合だけ
+/// 長さ形を採る（それ以外は仕様形を優先する）。
+type SelectedUserData<'a> = (Vec<(u16, &'a [u8])>, bool);
+
+fn select_user_data_entries<'a>(
+    spec: Option<ParsedUserData<'a>>,
+    length: Option<ParsedUserData<'a>>,
+) -> Option<SelectedUserData<'a>> {
+    match (spec, length) {
+        (
+            Some((spec_entries, spec_empty, spec_truncated)),
+            Some((length_entries, length_empty, length_truncated)),
+        ) => {
+            let choose_length = if spec_truncated != length_truncated {
+                !length_truncated
+            } else {
+                spec_empty && !length_empty
+            };
+            if choose_length {
+                Some((length_entries, length_truncated))
+            } else {
+                Some((spec_entries, spec_truncated))
+            }
+        }
+        (Some((entries, _, truncated)), None) => Some((entries, truncated)),
+        (None, Some((entries, _, truncated))) => Some((entries, truncated)),
+        (None, None) => None,
+    }
+}
+
 /// 旧式テキスト（QTFF User Data Text）のエントリ列を読む。
 ///
 /// `include_header` が true なら 16ビットサイズが4バイトヘッダを含む（仕様どおり）、
@@ -962,7 +1013,7 @@ fn parse_user_data_entries(
     payload: &[u8],
     include_header: bool,
     max_records: usize,
-) -> Option<(Vec<(u16, &[u8])>, bool, bool)> {
+) -> Option<ParsedUserData<'_>> {
     let mut entries = Vec::new();
     let mut cursor = 0usize;
     let mut any_empty = false;
@@ -2003,6 +2054,8 @@ mod tests {
 
     #[test]
     fn ilst_key_resolution_is_borrowed_for_data_less_items() {
+        // 処理量（clone 回数）自体は assert しない。旧実装では 4096 項×16 MiB の
+        // clone で実用上破綻する規模を結果と完了で固定する。
         let key = "k".repeat(16 * 1024 * 1024);
         let items: Vec<Vec<u8>> = (0..4096).map(|_| mdta_item(1, vec![])).collect();
         let file = mdta_file(&[key.as_str()], items);
@@ -2057,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn ilst_clone_budget_resets_per_ilst_block() {
+    fn ilst_clone_budget_is_shared_across_blocks_in_meta() {
         let key = "k".repeat(4 * 1024 * 1024);
         let datas: Vec<Vec<u8>> = (0..8).map(|_| data_atom(1, b"v")).collect();
         let item = mdta_item(1, datas);
@@ -2076,8 +2129,28 @@ mod tests {
             )],
         );
         let scan = scan(&file).expect("isobmff");
-        assert_eq!(scan.records.len(), 16);
-        assert_eq!(scan.incomplete, None);
+        // 共有キーの複製予算は meta 全体で 64 MiB。最初の ilst 8 件で使い切り、
+        // 2 つ目の ilst のレコードは棄却される。
+        assert_eq!(scan.records.len(), 8);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_shared_key_budget_spans_many_blocks() {
+        let key = "k".repeat(4 * 1024 * 1024);
+        let item = mdta_item(1, vec![data_atom(1, b"v")]);
+        let mut children = vec![keys_atom(&[key.as_str()])];
+        for _ in 0..32 {
+            children.push(ilst(vec![item.clone()]));
+        }
+        let file = mp4(
+            b"isom",
+            vec![atom(b"moov", &atom(b"udta", &iso_meta(children)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        // 1 レコード 8 MiB、meta 共有予算 64 MiB → 8 件。ブロック単位リセットなら 32 件完了。
+        assert_eq!(scan.records.len(), 8);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     #[test]
@@ -2312,6 +2385,44 @@ mod tests {
         // 1 レコードの複製コストは mean 8 MiB＋"namespace=" と label/keyword 2 バイト分。
         assert_eq!(scan.records.len(), 7);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn user_data_form_selection_prefers_untruncated_and_empty_rules() {
+        let a = b"a".as_slice();
+        let b = b"b".as_slice();
+        let spec_entries = || vec![(0u16, a)];
+        let length_entries = || vec![(0u16, b)];
+        // 仕様形が truncated、長さ形が正常 → 長さ形。
+        let chosen = super::select_user_data_entries(
+            Some((spec_entries(), false, true)),
+            Some((length_entries(), false, false)),
+        )
+        .unwrap();
+        assert_eq!(chosen.0[0].1, b);
+        assert!(!chosen.1);
+        // 長さ形が truncated、仕様形が正常 → 仕様形。
+        let chosen = super::select_user_data_entries(
+            Some((spec_entries(), false, false)),
+            Some((length_entries(), false, true)),
+        )
+        .unwrap();
+        assert_eq!(chosen.0[0].1, a);
+        assert!(!chosen.1);
+        // 両方空を含む場合は仕様形を優先。
+        let chosen = super::select_user_data_entries(
+            Some((spec_entries(), true, false)),
+            Some((length_entries(), true, false)),
+        )
+        .unwrap();
+        assert_eq!(chosen.0[0].1, a);
+        // 仕様形だけ空を含む場合は長さ形。
+        let chosen = super::select_user_data_entries(
+            Some((spec_entries(), true, false)),
+            Some((length_entries(), false, false)),
+        )
+        .unwrap();
+        assert_eq!(chosen.0[0].1, b);
     }
 
     #[test]
