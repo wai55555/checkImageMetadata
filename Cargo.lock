@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "fast_meta"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "crc32fast",
  "flate2",
