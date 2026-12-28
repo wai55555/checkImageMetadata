@@ -107,8 +107,14 @@ fn read_string(payload: &[u8], offset: usize) -> Option<(&[u8], usize)> {
 
 impl CommentScan {
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
+        // 構造の未解決を上限打ち切りより優先する。
+        match self.incomplete {
+            None => self.incomplete = Some(reason),
+            Some(ScanIncompleteReason::StructureUnresolved) => {}
+            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
+                self.incomplete = Some(reason);
+            }
+            Some(_) => {}
         }
     }
 }

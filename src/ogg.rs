@@ -205,8 +205,14 @@ struct Walker {
 
 impl Walker {
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
+        // 構造の未解決を上限打ち切りより優先する。
+        match self.incomplete {
+            None => self.incomplete = Some(reason),
+            Some(ScanIncompleteReason::StructureUnresolved) => {}
+            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
+                self.incomplete = Some(reason);
+            }
+            Some(_) => {}
         }
     }
 
@@ -637,14 +643,26 @@ mod tests {
         assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
         // 上限超過したストリームは done になり、同シリアルの後続パケットを読まない。
         assert!(walker.streams[0].1.done);
+        let before = walker.records.len();
         let skipped = opus_tags("vendor-skip", &["prompt=skipped"]);
         feed_packet(&mut walker, 0x3000, 0x00, &skipped);
+        assert_eq!(walker.records.len(), before);
         assert!(walker
             .records
             .iter()
             .all(|record| record.body.as_ref() != "skipped"));
 
-        // 別ストリームは読む。
+        // 同じシリアルでも BOS で始まる場合は新しい論理ストリーム（連結 Ogg）として読む。
+        let head_reused = opus_head();
+        feed_packet(&mut walker, 0x3000, 0x02, &head_reused);
+        let reused_tags = opus_tags("vendor-reused", &["prompt=bos-kept"]);
+        feed_packet(&mut walker, 0x3000, 0x00, &reused_tags);
+        assert!(walker
+            .records
+            .iter()
+            .any(|record| record.body.as_ref() == "bos-kept"));
+
+        // 別ストリームも読む。
         let head2 = opus_head();
         feed_packet(&mut walker, 0x4000, 0x02, &head2);
         let tags = opus_tags("vendor2", &["prompt=kept"]);

@@ -20,6 +20,9 @@ const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TAGS_PER_BLOCK: usize = 4096;
 /// ファイルあたりのレコード総数上限。§6.4.0。
 const MAX_TOTAL_RECORDS: usize = 16384;
+/// 1 ブロック内でレコードごとに複製する label/keyword/mean トークンの総バイト上限。
+/// ID3 と同じ 64 MB。最初の 1 レコードだけは上限超過でも保持する例外。
+const MAX_KEY_CLONE_BYTES: usize = 64 * 1024 * 1024;
 /// 入れ子の深さ上限。§6.4.0。
 const MAX_DEPTH: usize = 16;
 /// ヘッダ辿りの歩数上限。§6.4.0。
@@ -221,6 +224,10 @@ struct Walker<'a> {
     block_active: bool,
     /// 現在のブロックで発行したレコード数。
     block_records: usize,
+    /// ブロック内で残っているキー複製バイト予算。
+    block_clone_remaining: usize,
+    /// 現在のブロックで 1 レコード以上キーを複製したか（初回例外判定）。
+    block_clone_any: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -234,12 +241,20 @@ impl<'a> Walker<'a> {
             keys: Vec::new(),
             block_active: false,
             block_records: 0,
+            block_clone_remaining: MAX_KEY_CLONE_BYTES,
+            block_clone_any: false,
         }
     }
 
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
+        // 構造の未解決を上限打ち切りより優先する。
+        match self.incomplete {
+            None => self.incomplete = Some(reason),
+            Some(ScanIncompleteReason::StructureUnresolved) => {}
+            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
+                self.incomplete = Some(reason);
+            }
+            Some(_) => {}
         }
     }
 
@@ -471,11 +486,17 @@ impl<'a> Walker<'a> {
         let saved_unproven = self.unproven;
         let saved_block_active = self.block_active;
         let saved_block_records = self.block_records;
+        let saved_clone_remaining = self.block_clone_remaining;
+        let saved_clone_any = self.block_clone_any;
         self.block_active = true;
         self.block_records = 0;
+        self.block_clone_remaining = MAX_KEY_CLONE_BYTES;
+        self.block_clone_any = false;
         self.handle_ilst_inner(atom);
         self.block_active = saved_block_active;
         self.block_records = saved_block_records;
+        self.block_clone_remaining = saved_clone_remaining;
+        self.block_clone_any = saved_clone_any;
         self.unproven = saved_unproven;
     }
 
@@ -531,14 +552,14 @@ impl<'a> Walker<'a> {
             };
             match &child.kind {
                 b"data" => {
-                    match parse_data(child.payload) {
-                        Some(value) => {
-                            if datas.len() < max_datas {
-                                datas.push(value);
-                            }
+                    if child.payload.len() < 8 {
+                        self.mark(ScanIncompleteReason::StructureUnresolved);
+                    } else if datas.len() < max_datas {
+                        if let Some(value) = parse_data(child.payload) {
+                            datas.push(value);
                         }
-                        None => self.mark(ScanIncompleteReason::StructureUnresolved),
                     }
+                    // 上限超過分の data は値のコピーを行わない（ヘッダ検証のみ）。
                 }
                 b"mean" => mean = decode_fullbox_text(child.payload),
                 b"name" => name = decode_fullbox_text(child.payload),
@@ -607,8 +628,29 @@ impl<'a> Walker<'a> {
     /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
     /// 呼び出し側が項ごとに複数レコードを作る（§6.4.1）。
     fn emit_value(&mut self, key_name: &str, data: &DataValue, freetext_mean: Option<&str>) {
+        if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
         let normalized = av_keys::normalize_mdta_name(key_name);
         let (label, keyword) = av_keys::label_and_keyword(normalized);
+        // レコードごとに複製する label/keyword と namespace トークンの総量を
+        // ブロック全体の予算で抑える（最初の 1 レコードだけ例外）。
+        let mut clone_cost = label.len().saturating_add(keyword.len());
+        if let Some(mean) = freetext_mean {
+            if !mean.is_empty() {
+                clone_cost = clone_cost.saturating_add("namespace=".len() + mean.len());
+            }
+        }
+        if self.block_active {
+            let allowed = clone_cost <= self.block_clone_remaining || !self.block_clone_any;
+            if !allowed {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
+            self.block_clone_any = true;
+            self.block_clone_remaining = self.block_clone_remaining.saturating_sub(clone_cost);
+        }
         let mut tokens = DetailTokens::new();
         if freetext_mean.is_some() {
             tokens.push_token("origin=freeform");
@@ -666,21 +708,22 @@ impl<'a> Walker<'a> {
         // ある「サイズ＝テキスト長」の形へフォールバックする。両方が解析できる場合は、
         // 仕様形だけが空エントリ（ヌルパディング）を挟むときは「サイズ＝テキスト長」を
         // 採る（テキスト末尾が `00 04 .. ..` のときに仕様形が誤って通るため）。
-        let max_entries = MAX_TAGS_PER_BLOCK + 1;
-        let spec_form = parse_user_data_entries(payload, true, max_entries);
-        let length_form = parse_user_data_entries(payload, false, max_entries);
+        let max_records = MAX_TAGS_PER_BLOCK + 1;
+        let spec_form = parse_user_data_entries(payload, true, max_records);
+        let length_form = parse_user_data_entries(payload, false, max_records);
         let entries = match (spec_form, length_form) {
-            (Some((spec, spec_truncated)), Some((length, length_truncated))) => {
-                let spec_has_empty = spec.iter().any(|(_, text)| text.is_empty());
-                let length_has_empty = length.iter().any(|(_, text)| text.is_empty());
-                if spec_has_empty && !length_has_empty {
+            (
+                Some((spec, spec_empty, spec_truncated)),
+                Some((length, length_empty, length_truncated)),
+            ) => {
+                if spec_empty && !length_empty {
                     Some((length, length_truncated))
                 } else {
                     Some((spec, spec_truncated))
                 }
             }
-            (Some((spec, truncated)), None) => Some((spec, truncated)),
-            (None, Some((length, truncated))) => Some((length, truncated)),
+            (Some((spec, _, truncated)), None) => Some((spec, truncated)),
+            (None, Some((length, _, truncated))) => Some((length, truncated)),
             (None, None) => None,
         };
         if let Some((entries, truncated)) = entries {
@@ -857,17 +900,19 @@ fn decode_fullbox_text(payload: &[u8]) -> Option<String> {
 fn parse_user_data_entries(
     payload: &[u8],
     include_header: bool,
-    max_entries: usize,
-) -> Option<(Vec<(u16, &[u8])>, bool)> {
+    max_records: usize,
+) -> Option<(Vec<(u16, &[u8])>, bool, bool)> {
     let mut entries = Vec::new();
     let mut cursor = 0usize;
+    let mut any_empty = false;
     loop {
         if cursor >= payload.len() {
-            return Some((entries, false));
+            return Some((entries, any_empty, false));
         }
-        if entries.len() >= max_entries {
-            // 上限件数に達した。以降の解析は打ち切る（block 上限で未完になる）。
-            return Some((entries, true));
+        if entries.len() >= max_records {
+            // 空でないエントリ（発行可能レコード）が上限に達した。残りの妥当性は
+            // 検証せず打ち切る（ブロック上限で中止されるため）。
+            return Some((entries, any_empty, true));
         }
         let header = payload.get(cursor..cursor.checked_add(4)?)?;
         let size = usize::from(u16::from_be_bytes([header[0], header[1]]));
@@ -881,8 +926,12 @@ fn parse_user_data_entries(
             size
         };
         let text = payload.get(cursor + 4..(cursor + 4).checked_add(text_len)?)?;
-        // 空エントリも返す（どちらの形式で読むかの判定に使う。記録時は捨てる）。
-        entries.push((language, text));
+        if text.is_empty() {
+            // 形式選択の判定にだけ使う。記録候補には数えない。
+            any_empty = true;
+        } else {
+            entries.push((language, text));
+        }
         cursor += 4 + text_len;
     }
 }
@@ -1964,10 +2013,19 @@ mod tests {
         let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 16384);
         assert_eq!(scan.incomplete, None);
-        assert_eq!(bodies(&scan)[0], "v0");
-        assert_eq!(bodies(&scan)[4095], "v4095");
-        assert_eq!(bodies(&scan)[8192], "v8192");
-        assert_eq!(bodies(&scan)[16383], "v16383");
+        let values = bodies(&scan);
+        for (index, expected) in [
+            (0, "v0"),
+            (4095, "v4095"),
+            (4096, "v4096"),
+            (8191, "v8191"),
+            (8192, "v8192"),
+            (12287, "v12287"),
+            (12288, "v12288"),
+            (16383, "v16383"),
+        ] {
+            assert_eq!(values[index], expected, "value at {index}");
+        }
     }
 
     #[test]
@@ -2015,6 +2073,98 @@ mod tests {
     }
 
     #[test]
+    fn ilst_long_key_clone_budget_is_block_wide() {
+        let key = "k".repeat(16 * 1024 * 1024);
+        let datas: Vec<Vec<u8>> = (0..10).map(|_| data_atom(1, b"v")).collect();
+        let file = mdta_file(&[key.as_str()], vec![mdta_item(1, datas)]);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 2);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        for record in &scan.records {
+            assert_eq!(record.body, "v");
+            assert_eq!(record.keyword.as_deref(), Some(key.as_str()));
+            assert_eq!(record.label, key);
+        }
+    }
+
+    #[test]
+    fn freeform_mean_tokens_count_toward_the_clone_budget() {
+        let mean = "m".repeat(8 * 1024 * 1024);
+        let datas: Vec<Vec<u8>> = (0..10).map(|_| data_atom(1, b"v")).collect();
+        let file = mdta_file(&["prompt"], vec![freeform_item(&mean, "n", datas)]);
+        let scan = scan(&file).expect("isobmff");
+        // 1 レコードの複製コストは mean 8 MiB＋"namespace=" と label/keyword 2 バイト分。
+        assert_eq!(scan.records.len(), 7);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn legacy_udta_many_empty_entries_then_valid_record_is_kept() {
+        let mut payload = vec![0u8; 4097 * 4];
+        let text = b"final";
+        payload.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&0x55C4u16.to_be_bytes());
+        payload.extend_from_slice(text);
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["final"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn legacy_udta_exact_records_with_trailing_empty_entries_complete() {
+        let mut payload = Vec::new();
+        for _ in 0..4096 {
+            payload.extend_from_slice(&1u16.to_be_bytes());
+            payload.extend_from_slice(&0x55C4u16.to_be_bytes());
+            payload.push(b'v');
+        }
+        payload.extend_from_slice(&[0u8; 8]);
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn legacy_udta_truncated_prefix_does_not_validate_remainder() {
+        let mut payload = Vec::new();
+        for _ in 0..4098 {
+            payload.extend_from_slice(&1u16.to_be_bytes());
+            payload.extend_from_slice(&0x55C4u16.to_be_bytes());
+            payload.push(b'v');
+        }
+        payload.extend_from_slice(&[0xFF]);
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_broken_data_at_limit_prefers_structure_unresolved() {
+        let mut datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
+        datas.push(atom(b"data", b"bad"));
+        let file = mdta_file(&["prompt"], vec![mdta_item(1, datas)]);
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+        assert_ne!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
     fn keys_at_the_limit_are_read() {
         let keys: Vec<String> = (0..4096).map(|index| format!("key{index}")).collect();
         let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -2022,6 +2172,8 @@ mod tests {
         let file = mdta_file(&key_refs, items);
         let scan = scan(&file).expect("isobmff");
         assert_eq!(bodies(&scan), ["last"]);
+        assert_eq!(scan.records[0].keyword.as_deref(), Some("key4095"));
+        assert_eq!(scan.records[0].label, "key4095");
         assert_eq!(scan.incomplete, None);
     }
 
@@ -2040,13 +2192,20 @@ mod tests {
         };
         let udta = [
             atom(b"\xA9cmt", &build_payload(0)),
-            atom(b"\xA9des", &build_payload(3000)),
+            atom(b"\xA9cmt", &build_payload(3000)),
         ]
         .concat();
         let file = mp4(b"qt  ", vec![atom(b"moov", &atom(b"udta", &udta))]);
         let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 6000);
         assert_eq!(scan.incomplete, None);
+        assert_eq!(scan.records[0].keyword.as_deref(), Some("\u{a9}cmt"));
+        assert_eq!(scan.records[3000].keyword.as_deref(), Some("\u{a9}cmt"));
+        let values = bodies(&scan);
+        assert_eq!(values[0], "v0");
+        assert_eq!(values[2999], "v2999");
+        assert_eq!(values[3000], "v3000");
+        assert_eq!(values[5999], "v5999");
     }
 
     #[test]
@@ -2088,10 +2247,11 @@ mod tests {
         let keys: Vec<String> = (0..4096).map(|index| format!("key{index}")).collect();
         let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
         let mut children = vec![keys_atom(&key_refs)];
-        for _ in 0..5 {
+        for block in 0..5 {
             let items: Vec<Vec<u8>> = (1..=4096)
                 .map(|index| {
-                    mdta_item(index as u32, vec![data_atom(1, format!("v{index}").as_bytes())])
+                    let value = format!("v{}", block * 4096 + (index - 1));
+                    mdta_item(index as u32, vec![data_atom(1, value.as_bytes())])
                 })
                 .collect();
             children.push(ilst(items));
@@ -2103,6 +2263,19 @@ mod tests {
         let scan = scan(&file).expect("isobmff");
         assert_eq!(scan.records.len(), 16384);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        let values = bodies(&scan);
+        for (index, expected) in [
+            (0, "v0"),
+            (4095, "v4095"),
+            (4096, "v4096"),
+            (8191, "v8191"),
+            (8192, "v8192"),
+            (12287, "v12287"),
+            (12288, "v12288"),
+            (16383, "v16383"),
+        ] {
+            assert_eq!(values[index], expected, "value at {index}");
+        }
     }
 
     #[test]

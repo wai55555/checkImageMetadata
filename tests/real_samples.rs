@@ -184,8 +184,12 @@ fn assert_workflow_graph(body: &str, expected: &[(&str, &str)], expected_links: 
             .get("type")
             .and_then(|value| value.as_str())
             .expect("workflow node has type");
-        actual.insert(id.to_string(), node_type.to_owned());
+        assert!(
+            actual.insert(id.to_string(), node_type.to_owned()).is_none(),
+            "duplicate workflow node id {id}"
+        );
     }
+    assert_eq!(nodes.len(), expected.len(), "workflow node count");
     assert_eq!(actual, expected_map(expected));
     let links = workflow
         .get("links")
@@ -406,29 +410,34 @@ fn fixture_files_match_recorded_size_and_crc32() {
 #[test]
 fn fixture_directory_and_readme_match_the_recorded_table() {
     let directory = fixture_path("");
-    let mut names: Vec<String> = std::fs::read_dir(&directory)
-        .expect("read fixture directory")
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.path().is_file())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "README.md")
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&directory).expect("read fixture directory") {
+        let entry = entry.expect("fixture directory entry");
+        assert!(
+            entry.path().is_file(),
+            "unexpected non-file entry: {:?}",
+            entry.path()
+        );
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
     names.sort();
     let mut expected_names: Vec<String> = FIXTURE_FILES
         .iter()
         .map(|(name, _, _)| (*name).to_owned())
         .collect();
+    expected_names.push("README.md".to_owned());
     expected_names.sort();
     assert_eq!(names, expected_names);
 
     let readme = std::fs::read_to_string(directory.join("README.md")).expect("read fixture README");
     for (name, expected_len, expected_crc) in FIXTURE_FILES {
         let prefix = format!("| `{name}`");
-        let line = readme
+        let rows: Vec<&str> = readme
             .lines()
-            .find(|line| line.starts_with(&prefix))
-            .unwrap_or_else(|| panic!("README row for {name}"));
-        let columns: Vec<&str> = line.split(" | ").collect();
+            .filter(|line| line.starts_with(&prefix))
+            .collect();
+        assert_eq!(rows.len(), 1, "README row count for {name}");
+        let columns: Vec<&str> = rows[0].split(" | ").collect();
         let expected_len_text = expected_len.to_string();
         let expected_crc_text = format!("0x{expected_crc:08x}");
         assert_eq!(columns.get(2).map(|value| value.trim()), Some(expected_len_text.as_str()), "README size for {name}");

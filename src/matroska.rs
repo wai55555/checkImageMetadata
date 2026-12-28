@@ -331,8 +331,14 @@ impl<'a> Walker<'a> {
     }
 
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
+        // 構造の未解決を上限打ち切りより優先する。
+        match self.incomplete {
+            None => self.incomplete = Some(reason),
+            Some(ScanIncompleteReason::StructureUnresolved) => {}
+            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
+                self.incomplete = Some(reason);
+            }
+            Some(_) => {}
         }
     }
 
@@ -1791,10 +1797,18 @@ mod tests {
         assert_eq!(scan.records.len(), 16384);
         assert_eq!(scan.incomplete, None);
         let values = bodies(&scan);
-        assert_eq!(values[0], "v0");
-        assert_eq!(values[4095], "v4095");
-        assert_eq!(values[8192], "v8192");
-        assert_eq!(values[16383], "v16383");
+        for (index, expected) in [
+            (0, "v0"),
+            (4095, "v4095"),
+            (4096, "v4096"),
+            (8191, "v8191"),
+            (8192, "v8192"),
+            (12287, "v12287"),
+            (12288, "v12288"),
+            (16383, "v16383"),
+        ] {
+            assert_eq!(values[index], expected, "value at {index}");
+        }
     }
 
     #[test]
@@ -1814,19 +1828,33 @@ mod tests {
     #[test]
     fn record_total_limit_is_reported_incomplete() {
         // 1 ブロック 4096 件の Tags を 5 つ並べ、ファイル全体の上限 16384 件で打ち切る。
-        let mut block = Vec::new();
-        let one = simple_tag("K", "v");
-        for _ in 0..4096 {
-            block.extend_from_slice(&one);
-        }
-        let tags_element = tags(&tag(&block));
         let mut segment = Vec::new();
-        for _ in 0..5 {
-            segment.extend_from_slice(&tags_element);
+        for block in 0..5 {
+            let mut tag_payload = Vec::new();
+            for index in 0..4096 {
+                tag_payload.extend_from_slice(&simple_tag(
+                    "K",
+                    &format!("v{}", block * 4096 + index),
+                ));
+            }
+            segment.extend_from_slice(&tags(&tag(&tag_payload)));
         }
         let scan = scan(&webm(&segment)).expect("matroska");
         assert_eq!(scan.records.len(), 16384);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        let values = bodies(&scan);
+        for (index, expected) in [
+            (0, "v0"),
+            (4095, "v4095"),
+            (4096, "v4096"),
+            (8191, "v8191"),
+            (8192, "v8192"),
+            (12287, "v12287"),
+            (12288, "v12288"),
+            (16383, "v16383"),
+        ] {
+            assert_eq!(values[index], expected, "value at {index}");
+        }
     }
 
     fn nested_simple_tag(depth: usize) -> Vec<u8> {
