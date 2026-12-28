@@ -1028,6 +1028,32 @@ mod tests {
     }
 
     #[test]
+    fn bext_chunk_over_the_block_limit_is_skipped_as_incomplete() {
+        let oversized = vec![0u8; MAX_BLOCK_BYTES + 1];
+        let file = wav(&[
+            chunk(b"bext", &oversized),
+            chunk(b"LIST", &info_payload(&[(b"INAM", "kept")])),
+        ]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(bodies(&scan), ["kept"]);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn record_total_limit_is_reported_incomplete() {
+        // 1 リスト 4096 件の LIST INFO を 5 つ並べ、ファイル全体の上限 16384 件で打ち切る。
+        let mut payload = b"INFO".to_vec();
+        for _ in 0..4096 {
+            payload.extend_from_slice(&chunk(b"I000", b"v"));
+        }
+        let list = chunk(b"LIST", &payload);
+        let chunks: Vec<Vec<u8>> = (0..5).map(|_| list.clone()).collect();
+        let scan = scan(&wav(&chunks)).expect("riff");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
     fn truncated_inputs_never_panic() {
         let file = wav(&[
             chunk(b"LIST", &info_payload(&[(b"INAM", "a title"), (b"IART", "an artist")])),

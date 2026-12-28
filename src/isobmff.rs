@@ -1919,6 +1919,67 @@ mod tests {
     }
 
     #[test]
+    fn meta_block_over_the_block_limit_is_skipped_as_incomplete() {
+        // ilst の 64 MB 超で meta atom 自体がブロック上限を超える。ブロックは
+        // スキップされ、未完を立てる。
+        let oversized = vec![0u8; MAX_BLOCK_BYTES];
+        let meta = iso_meta(vec![keys_atom(&["prompt"]), atom(b"ilst", &oversized)]);
+        let file = mp4(
+            b"isom",
+            vec![atom(b"moov", &atom(b"udta", &meta))],
+        );
+        let scan = super::scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn fallback_candidate_limit_is_respected() {
+        // moov 候補は最大 16 件。子 atom を持たない不正な候補が 16 件先にあると
+        // 本物の moov には届かず、フォールバック失敗で終わる。
+        let real = atom(
+            b"moov",
+            &atom(
+                b"udta",
+                &iso_meta(vec![
+                    keys_atom(&["prompt"]),
+                    ilst(vec![mdta_item(1, vec![data_atom(1, b"fallback prompt")])]),
+                ]),
+            ),
+        );
+        let build = |decoys: usize| {
+            let mut file = ftyp(b"isom");
+            // トップレベルウォークを壊す（サイズ不正の atom）。
+            file.extend_from_slice(&4u32.to_be_bytes());
+            file.extend_from_slice(b"junk");
+            for _ in 0..decoys {
+                // 子を持たない moov は候補として棄却される。
+                file.extend_from_slice(&atom(b"moov", b""));
+            }
+            file.extend_from_slice(&real);
+            file
+        };
+
+        let scan = super::scan(&build(16)).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::FallbackNotFound)
+        );
+
+        let scan = super::scan(&build(15)).expect("isobmff");
+        assert_eq!(bodies(&scan), ["fallback prompt"]);
+        assert_eq!(
+            scan.records[0].detail.as_deref(),
+            Some(AV_FALLBACK_UNPROVEN)
+        );
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
     fn truncated_inputs_never_panic() {
         let file = mdta_file(
             &["prompt"],

@@ -212,7 +212,7 @@ impl Walker {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, scan, FlacScan};
+    use super::{detect, scan, FlacScan, MAX_BLOCK_STEPS};
     use crate::extract::{Format, ScanIncompleteReason};
     use crate::record::{Source, AV_FALLBACK_UNPROVEN};
 
@@ -559,6 +559,74 @@ mod tests {
     }
 
     // ---- malformed ----
+
+    #[test]
+    fn record_total_limit_is_reported_incomplete() {
+        // 1 ブロック 4096 エントリの Vorbis comment を 4 つ並べ、ファイル全体の
+        // 上限 16384 件を超えたところで打ち切る。
+        let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let payload = comment_payload("vendor", &refs);
+        let blocks: Vec<Vec<u8>> = (0..4)
+            .map(|index| block(4, &payload, index == 3))
+            .collect();
+        let file = flac(&blocks);
+        let scan = scan(&file).expect("flac");
+        assert_eq!(scan.records.len(), 4 * 4097);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn recovery_candidate_limit_is_respected() {
+        // 壊れた ID3 タグサイズからの fLaC 探索は候補 16 件まで。STREAMINFO が続かない
+        // 偽 fLaC が 16 件先にあると本物に届かず、FLAC と判定しない。
+        let broken_tag = b"ID3\x03\x00\x00\x80\x00\x00\x00";
+        let decoy = b"fLaC\x01\x02\x03\x04";
+        let real = flac_with_comments("vendor", &["prompt=recovered"]);
+        let build = |decoys: usize| {
+            let mut file = broken_tag.to_vec();
+            for _ in 0..decoys {
+                file.extend_from_slice(decoy);
+            }
+            file.extend_from_slice(&real);
+            file
+        };
+
+        let exhausted = build(16);
+        assert_eq!(detect(&exhausted), None);
+        assert!(scan(&exhausted).is_none());
+
+        let adopted = build(15);
+        assert_eq!(detect(&adopted), Some(Format::Flac));
+        let scan = scan(&adopted).expect("flac");
+        assert_eq!(bodies(&scan), ["vendor", "recovered"]);
+        for record in &scan.records {
+            assert!(
+                record.detail.as_deref().is_some_and(|detail| detail
+                    .split(';')
+                    .any(|token| token == AV_FALLBACK_UNPROVEN)),
+                "unmarked record: {record:?}"
+            );
+        }
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn block_step_limit_is_reported_incomplete() {
+        // 長さ 0 の PADDING ブロックを歩数上限より多く並べる。
+        let count = MAX_BLOCK_STEPS + 1;
+        let mut file = b"fLaC".to_vec();
+        file.reserve(count * 4);
+        for _ in 0..count {
+            file.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        }
+        let scan = scan(&file).expect("flac");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
 
     #[test]
     fn truncated_inputs_never_panic() {
