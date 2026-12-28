@@ -1918,19 +1918,95 @@ mod tests {
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
+    fn meta_at_exact_block_limit(prompt: &[u8]) -> Vec<u8> {
+        // meta atom 全体（ヘッダ 8 バイトを含む）をちょうど 64 MB にする。
+        let mut children = vec![0u8; 4];
+        children.extend_from_slice(&hdlr());
+        children.extend_from_slice(&keys_atom(&["prompt"]));
+        children.extend_from_slice(&ilst(vec![mdta_item(
+            1,
+            vec![data_atom(1, prompt)],
+        )]));
+        let target_payload = MAX_BLOCK_BYTES - 8;
+        let filler_len = target_payload - children.len() - 8;
+        children.extend_from_slice(&atom(b"free", &vec![0u8; filler_len]));
+        let meta = atom(b"meta", &children);
+        assert_eq!(meta.len(), MAX_BLOCK_BYTES);
+        meta
+    }
+
     #[test]
-    fn meta_block_over_the_block_limit_is_skipped_as_incomplete() {
-        // ilst の 64 MB 超で meta atom 自体がブロック上限を超える。ブロックは
-        // スキップされ、未完を立てる。
-        let oversized = vec![0u8; MAX_BLOCK_BYTES];
-        let meta = iso_meta(vec![keys_atom(&["prompt"]), atom(b"ilst", &oversized)]);
+    fn meta_block_at_the_block_limit_is_read() {
+        let meta = meta_at_exact_block_limit(b"kept");
+        let file = mp4(b"isom", vec![atom(b"moov", &atom(b"udta", &meta))]);
+        let scan = super::scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["kept"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn meta_block_over_the_block_limit_is_skipped_and_siblings_are_kept() {
+        // 64 MB 超の meta ブロックはスキップし、後続の meta ブロックは読む。
+        let oversized = iso_meta(vec![
+            keys_atom(&["prompt"]),
+            atom(b"ilst", &vec![0u8; MAX_BLOCK_BYTES]),
+        ]);
+        assert!(oversized.len() > MAX_BLOCK_BYTES);
+        let kept = iso_meta(vec![
+            keys_atom(&["prompt"]),
+            ilst(vec![mdta_item(1, vec![data_atom(1, b"kept")])]),
+        ]);
         let file = mp4(
             b"isom",
-            vec![atom(b"moov", &atom(b"udta", &meta))],
+            vec![atom(
+                b"moov",
+                &atom(b"udta", &[oversized, kept].concat()),
+            )],
         );
         let scan = super::scan(&file).expect("isobmff");
-        assert!(scan.records.is_empty());
+        assert_eq!(bodies(&scan), ["kept"]);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn ilst_atom_at_the_block_limit_is_read() {
+        // ilst 単体の上限判定。ちょうど 64 MB の ilst を直接歩かせる。
+        let mut bytes = vec![0u8; MAX_BLOCK_BYTES];
+        let item_size = (MAX_BLOCK_BYTES - 8) as u32;
+        bytes[8..12].copy_from_slice(&item_size.to_be_bytes());
+        bytes[12..16].copy_from_slice(&[0xA9, b'x', b'y', b'z']);
+        let child_size = (MAX_BLOCK_BYTES - 16) as u32;
+        bytes[16..20].copy_from_slice(&child_size.to_be_bytes());
+        bytes[20..24].copy_from_slice(b"free");
+        let atom = super::Atom {
+            kind: *b"ilst",
+            start: 0,
+            header_len: 8,
+            end: MAX_BLOCK_BYTES,
+            payload: &bytes[8..],
+            size_zero: false,
+        };
+        let mut walker = super::Walker::new(&bytes);
+        walker.handle_ilst(&atom);
+        assert!(walker.incomplete.is_none());
+    }
+
+    #[test]
+    fn ilst_atom_over_the_block_limit_is_skipped() {
+        // ilst 単体で 64 MB を 1 バイト超える場合も、そのブロックを打ち切る。
+        let bytes = Vec::new();
+        let atom = super::Atom {
+            kind: *b"ilst",
+            start: 0,
+            header_len: 8,
+            end: MAX_BLOCK_BYTES + 1,
+            payload: &[],
+            size_zero: false,
+        };
+        let mut walker = super::Walker::new(&bytes);
+        walker.handle_ilst(&atom);
+        assert!(walker.records.is_empty());
+        assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     #[test]

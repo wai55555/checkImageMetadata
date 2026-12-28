@@ -1791,16 +1791,29 @@ mod tests {
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
-    #[test]
-    fn simple_tag_nesting_over_the_depth_limit_is_reported_incomplete() {
-        // Tag の下に SimpleTag を 18 段入れ子にする（EBML の深さ上限 16 超）。
+    fn nested_simple_tag(depth: usize) -> Vec<u8> {
         let mut payload = element(&ID_TAG_NAME, b"NAME");
         payload.extend_from_slice(&element(&ID_TAG_STRING, b"value"));
         let mut nested = element(&ID_SIMPLE_TAG, &payload);
-        for _ in 0..17 {
+        for _ in 1..depth {
             nested = element(&ID_SIMPLE_TAG, &nested);
         }
-        let segment = tags(&tag(&nested));
+        nested
+    }
+
+    #[test]
+    fn simple_tag_nesting_at_the_depth_limit_is_read() {
+        // Tag 直下の SimpleTag を 1 段目として 16 段までは読める。
+        let segment = tags(&tag(&nested_simple_tag(16)));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&scan), ["value"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn simple_tag_nesting_over_the_depth_limit_is_reported_incomplete() {
+        // 17 段目は深さ上限 16 を超えるため、その枝を打ち切って未完を立てる。
+        let segment = tags(&tag(&nested_simple_tag(17)));
         let scan = scan(&webm(&segment)).expect("matroska");
         assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));

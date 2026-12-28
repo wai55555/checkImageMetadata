@@ -99,10 +99,13 @@ pub fn scan(bytes: &[u8]) -> Option<FlacScan> {
     };
 
     // 前置された ID3v2 タグは中身を落とさず別レコードとして残す。
+    let mut record_limit_hit = false;
     if cursor != 4 {
         let tag_end = cursor - 4;
         let tag = id3::scan(&bytes[..tag_end]);
-        walker.records.extend(tag.records);
+        if !walker.extend_records(tag.records) {
+            record_limit_hit = true;
+        }
         if tag.incomplete.is_some() {
             walker.mark(ScanIncompleteReason::StructureUnresolved);
         }
@@ -112,7 +115,7 @@ pub fn scan(bytes: &[u8]) -> Option<FlacScan> {
     }
 
     let mut steps = 0usize;
-    loop {
+    while !record_limit_hit {
         if steps >= MAX_BLOCK_STEPS {
             walker.mark(ScanIncompleteReason::LimitReached);
             break;
@@ -146,18 +149,20 @@ pub fn scan(bytes: &[u8]) -> Option<FlacScan> {
                         &[],
                         walker.recovered,
                     );
-                    walker.records.extend(parsed.records);
+                    if !walker.extend_records(parsed.records) {
+                        record_limit_hit = true;
+                    }
                     if let Some(reason) = parsed.incomplete {
                         walker.mark(reason);
                     }
                 }
             }
-            BLOCK_PICTURE => walker.push_picture(payload),
+            BLOCK_PICTURE => record_limit_hit = !walker.push_picture(payload),
             // STREAMINFO 等の非メタデータブロックはサイズで読み飛ばす（未完にしない）。
             _ => {}
         }
-        if walker.records.len() >= MAX_TOTAL_RECORDS {
-            walker.mark(ScanIncompleteReason::LimitReached);
+        if record_limit_hit {
+            // ファイルあたりのレコード総数上限。以後のブロックを打ち切る。
             break;
         }
         cursor = payload_end;
@@ -192,21 +197,41 @@ impl Walker {
         }
     }
 
+    /// レコードを1件追加する。上限に達していたら未完（上限打ち切り）を立てて false。
+    fn push_record(&mut self, record: RecordView<'static>) -> bool {
+        if self.records.len() >= MAX_TOTAL_RECORDS {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return false;
+        }
+        self.records.push(record);
+        true
+    }
+
+    /// まとめて追加する。上限で打ち切った場合は false。
+    fn extend_records(&mut self, records: Vec<RecordView<'static>>) -> bool {
+        for record in records {
+            if !self.push_record(record) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// PICTURE ブロックの存在レコード。中身は読まず、存在とバイト長だけ残す。
-    fn push_picture(&mut self, payload: &[u8]) {
+    fn push_picture(&mut self, payload: &[u8]) -> bool {
         let mut tokens = DetailTokens::new();
         if self.recovered {
             tokens.push_token(record::AV_FALLBACK_UNPROVEN);
         }
         tokens.push_token("origin=picture");
         tokens.push_number("bytes", payload.len() as u64);
-        self.records.push(RecordView {
+        self.push_record(RecordView {
             source: Source::FlacComment,
             label: Cow::Borrowed("Picture"),
             body: Cow::Owned(String::new()),
             keyword: Some(Cow::Borrowed("picture")),
             detail: tokens.finish(),
-        });
+        })
     }
 }
 
@@ -563,17 +588,40 @@ mod tests {
     #[test]
     fn record_total_limit_is_reported_incomplete() {
         // 1 ブロック 4096 エントリの Vorbis comment を 4 つ並べ、ファイル全体の
-        // 上限 16384 件を超えたところで打ち切る。
+        // 上限 16384 件に達したら打ち切る。5 ブロック目は読まない。
         let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
         let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
         let payload = comment_payload("vendor", &refs);
-        let blocks: Vec<Vec<u8>> = (0..4)
-            .map(|index| block(4, &payload, index == 3))
+        let marker = comment_payload("vendor", &["MARKER=kept"]);
+        let mut blocks: Vec<Vec<u8>> = (0..4)
+            .map(|_| block(4, &payload, false))
             .collect();
+        blocks.push(block(4, &marker, true));
         let file = flac(&blocks);
         let scan = scan(&file).expect("flac");
-        assert_eq!(scan.records.len(), 4 * 4097);
+        assert_eq!(scan.records.len(), 16384);
+        assert!(scan.records.iter().all(|record| record.keyword.as_deref() != Some("MARKER")));
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn record_total_limit_exactly_completes() {
+        // 3 ブロック（各 4097 件）＋4 ブロック目 4093 件でちょうど 16384 件。
+        let full_entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let full_refs: Vec<&str> = full_entries.iter().map(String::as_str).collect();
+        let full_payload = comment_payload("vendor", &full_refs);
+        let tail_entries: Vec<String> = (0..4092).map(|index| format!("T{index}=v")).collect();
+        let tail_refs: Vec<&str> = tail_entries.iter().map(String::as_str).collect();
+        let tail_payload = comment_payload("vendor", &tail_refs);
+        let mut blocks: Vec<Vec<u8>> = (0..3)
+            .map(|_| block(4, &full_payload, false))
+            .collect();
+        blocks.push(block(4, &tail_payload, true));
+        let file = flac(&blocks);
+        let scan = scan(&file).expect("flac");
+        assert_eq!(scan.records.len(), 3 * 4097 + 4093);
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
     }
 
     #[test]
@@ -612,6 +660,21 @@ mod tests {
             scan.incomplete,
             Some(ScanIncompleteReason::StructureUnresolved)
         );
+    }
+
+    #[test]
+    fn block_steps_at_the_limit_complete() {
+        // 歩数上限ちょうど（1,000,000 ブロック）で最終ブロックフラグが立っていれば完了。
+        let count = MAX_BLOCK_STEPS;
+        let mut file = b"fLaC".to_vec();
+        file.reserve(count * 4);
+        for index in 0..count {
+            let header = if index + 1 == count { 0x81 } else { 0x01 };
+            file.extend_from_slice(&[header, 0x00, 0x00, 0x00]);
+        }
+        let scan = scan(&file).expect("flac");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, None);
     }
 
     #[test]

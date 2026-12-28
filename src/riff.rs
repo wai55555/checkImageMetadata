@@ -1028,6 +1028,17 @@ mod tests {
     }
 
     #[test]
+    fn bext_chunk_at_the_block_limit_is_read() {
+        // bext ペイロードがブロック上限ちょうどでも読める（判定は「超えたら」）。
+        let mut payload = vec![0u8; MAX_BLOCK_BYTES];
+        payload[..5].copy_from_slice(b"hello");
+        let file = wav(&[chunk(b"bext", &payload)]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(bodies(&scan), ["hello"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
     fn bext_chunk_over_the_block_limit_is_skipped_as_incomplete() {
         let oversized = vec![0u8; MAX_BLOCK_BYTES + 1];
         let file = wav(&[

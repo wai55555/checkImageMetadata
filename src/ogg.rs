@@ -141,6 +141,7 @@ pub fn scan(bytes: &[u8]) -> Option<OggScan> {
     let mut walker = Walker {
         records: Vec::new(),
         incomplete: None,
+        record_limit_reached: false,
         streams: Vec::new(),
         stream_index: std::collections::HashMap::new(),
         next_stream_index: 0,
@@ -165,8 +166,8 @@ pub fn scan(bytes: &[u8]) -> Option<OggScan> {
             break;
         }
         cursor = page.end;
-        if walker.records.len() >= MAX_TOTAL_RECORDS {
-            walker.mark(ScanIncompleteReason::LimitReached);
+        if walker.record_limit_reached {
+            // ファイルあたりのレコード総数上限。以後のページを打ち切る。
             break;
         }
     }
@@ -194,6 +195,8 @@ struct StreamState {
 struct Walker {
     records: Vec<RecordView<'static>>,
     incomplete: Option<ScanIncompleteReason>,
+    /// レコード総数上限で打ち切ったか。
+    record_limit_reached: bool,
     streams: Vec<(u32, StreamState)>,
     /// シリアル番号から `streams` の位置を引く索引（ページあたり定数時間）。
     stream_index: std::collections::HashMap<u32, usize>,
@@ -205,6 +208,27 @@ impl Walker {
         if self.incomplete.is_none() {
             self.incomplete = Some(reason);
         }
+    }
+
+    /// レコードを1件追加する。上限に達していたら未完を立てて false。
+    fn push_record(&mut self, record: RecordView<'static>) -> bool {
+        if self.records.len() >= MAX_TOTAL_RECORDS {
+            self.record_limit_reached = true;
+            self.mark(ScanIncompleteReason::LimitReached);
+            return false;
+        }
+        self.records.push(record);
+        true
+    }
+
+    /// まとめて追加する。上限で打ち切った場合は false。
+    fn extend_records(&mut self, records: Vec<RecordView<'static>>) -> bool {
+        for record in records {
+            if !self.push_record(record) {
+                return false;
+            }
+        }
+        true
     }
 
     fn stream_position(&mut self, serial: u32, beginning_of_stream: bool) -> usize {
@@ -324,7 +348,7 @@ impl Walker {
 
     fn emit_comment(&mut self, payload: &[u8], prefix: &[String]) {
         let parsed = vorbis_comment::parse(payload, Source::OggComment, prefix, false);
-        self.records.extend(parsed.records);
+        self.extend_records(parsed.records);
         if let Some(reason) = parsed.incomplete {
             self.mark(reason);
         }
@@ -676,8 +700,8 @@ mod tests {
 
     #[test]
     fn record_total_limit_is_reported_incomplete() {
-        // 1 ストリームあたり 4096 エントリのコメントを 4 ストリーム連結し、
-        // ファイル全体の上限 16384 件を超えたところで打ち切る。
+        // 1 ストリームあたり 4096 エントリのコメントを連結し、ファイル全体の上限
+        // 16384 件に達したら打ち切る。5 ストリーム目は読まない。
         let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
         let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
         let tags_packet = opus_tags("vendor", &refs);
@@ -687,9 +711,36 @@ mod tests {
             file.extend_from_slice(&packet_page(serial, 0x02, &[&opus_head()]));
             file.extend_from_slice(&packet_page(serial, 0, &[&tags_packet]));
         }
+        let marker_packet = opus_tags("vendor", &["MARKER=kept"]);
+        file.extend_from_slice(&packet_page(0x8000, 0x02, &[&opus_head()]));
+        file.extend_from_slice(&packet_page(0x8000, 0, &[&marker_packet]));
         let scan = scan(&file).expect("ogg");
-        assert_eq!(scan.records.len(), 4 * 4097);
+        assert_eq!(scan.records.len(), 16384);
+        assert!(scan.records.iter().all(|record| record.keyword.as_deref() != Some("MARKER")));
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn record_total_limit_exactly_completes() {
+        // 3 ストリーム（各 4097 件）＋4 ストリーム目 4093 件でちょうど 16384 件。
+        let full_entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let full_refs: Vec<&str> = full_entries.iter().map(String::as_str).collect();
+        let full_packet = opus_tags("vendor", &full_refs);
+        let tail_entries: Vec<String> = (0..4092).map(|index| format!("T{index}=v")).collect();
+        let tail_refs: Vec<&str> = tail_entries.iter().map(String::as_str).collect();
+        let tail_packet = opus_tags("vendor", &tail_refs);
+        let mut file = Vec::new();
+        for index in 0..3u32 {
+            let serial = 0x7000 + index;
+            file.extend_from_slice(&packet_page(serial, 0x02, &[&opus_head()]));
+            file.extend_from_slice(&packet_page(serial, 0, &[&full_packet]));
+        }
+        file.extend_from_slice(&packet_page(0x8000, 0x02, &[&opus_head()]));
+        file.extend_from_slice(&packet_page(0x8000, 0, &[&tail_packet]));
+        let scan = scan(&file).expect("ogg");
+        assert_eq!(scan.records.len(), 3 * 4097 + 4093);
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
     }
 
     #[test]
