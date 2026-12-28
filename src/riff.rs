@@ -78,6 +78,8 @@ struct Walker {
     records: Vec<RecordView<'static>>,
     incomplete: Option<ScanIncompleteReason>,
     steps: usize,
+    /// 同一ファイル内の ID3 タグ（複数 `id3 ` チャンク等）で共有するレコード複製予算。
+    id3_budget: crate::record::CloneBudget,
 }
 
 impl Walker {
@@ -86,19 +88,12 @@ impl Walker {
             records: Vec::new(),
             incomplete: None,
             steps: 0,
+            id3_budget: crate::record::CloneBudget::new(),
         }
     }
 
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        // 構造の未解決を上限打ち切りより優先する。
-        match self.incomplete {
-            None => self.incomplete = Some(reason),
-            Some(ScanIncompleteReason::StructureUnresolved) => {}
-            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
-                self.incomplete = Some(reason);
-            }
-            Some(_) => {}
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
     /// 1歩進める。歩数上限に達したら false。
@@ -436,7 +431,7 @@ impl Walker {
 
     /// `id3 `/`ID3 ` チャンク。中身は ID3v2 パーサへ渡す。
     fn handle_id3(&mut self, payload: &[u8]) {
-        let parsed = id3::scan(payload);
+        let parsed = id3::scan_with_budget(payload, &mut self.id3_budget);
         for record in parsed.records {
             self.push(record);
         }
@@ -944,6 +939,50 @@ mod tests {
         let scan = scan(&file).expect("riff");
         assert_eq!(scan.records.len(), 4096);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn id3_chunks_share_the_clone_budget_across_chunks() {
+        let description = "d".repeat(4 * 1024 * 1024);
+        let mut payload = vec![0x00u8];
+        payload.extend_from_slice(description.as_bytes());
+        payload.push(0x00);
+        for index in 0..3 {
+            if index > 0 {
+                payload.push(0x00);
+            }
+            payload.extend_from_slice(format!("v{index}").as_bytes());
+        }
+        let mut frame = b"TXXX".to_vec();
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&payload);
+        let tag = id3_tag(&frame);
+        let chunks: Vec<Vec<u8>> = (0..3).map(|_| chunk(b"id3 ", &tag)).collect();
+        let scan = scan(&wav(&chunks)).expect("riff");
+        // 1 レコード 8 MiB、合計 64 MiB の予算を 3 チャンクで共有するため 8 件で打ち切り。
+        assert_eq!(scan.records.len(), 8);
+        assert_eq!(
+            bodies(&scan),
+            ["v0", "v1", "v2", "v0", "v1", "v2", "v0", "v1"]
+        );
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn mark_priority_prefers_structure_then_limit() {
+        let mut walker = super::Walker::new();
+        walker.mark(ScanIncompleteReason::LimitReached);
+        walker.mark(ScanIncompleteReason::StructureUnresolved);
+        assert_eq!(
+            walker.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+
+        let mut walker = super::Walker::new();
+        walker.mark(ScanIncompleteReason::FallbackNotFound);
+        walker.mark(ScanIncompleteReason::LimitReached);
+        assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     #[test]

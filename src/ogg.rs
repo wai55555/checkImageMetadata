@@ -142,6 +142,7 @@ pub fn scan(bytes: &[u8]) -> Option<OggScan> {
         records: Vec::new(),
         incomplete: None,
         record_limit_reached: false,
+        stopped_by_limit: false,
         streams: Vec::new(),
         stream_index: std::collections::HashMap::new(),
         next_stream_index: 0,
@@ -153,6 +154,7 @@ pub fn scan(bytes: &[u8]) -> Option<OggScan> {
         }
         if cursor >= MAX_SCAN_BYTES {
             // 走査バイト数の上限。以降のページは読まない。
+            walker.stopped_by_limit = true;
             walker.mark(ScanIncompleteReason::LimitReached);
             break;
         }
@@ -168,6 +170,7 @@ pub fn scan(bytes: &[u8]) -> Option<OggScan> {
         cursor = page.end;
         if walker.record_limit_reached {
             // ファイルあたりのレコード総数上限。以後のページを打ち切る。
+            walker.stopped_by_limit = true;
             break;
         }
     }
@@ -197,6 +200,8 @@ struct Walker {
     incomplete: Option<ScanIncompleteReason>,
     /// レコード総数上限で打ち切ったか。
     record_limit_reached: bool,
+    /// 上限（走査バイト数またはレコード総数）で走査を止めたか。
+    stopped_by_limit: bool,
     streams: Vec<(u32, StreamState)>,
     /// シリアル番号から `streams` の位置を引く索引（ページあたり定数時間）。
     stream_index: std::collections::HashMap<u32, usize>,
@@ -205,15 +210,7 @@ struct Walker {
 
 impl Walker {
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        // 構造の未解決を上限打ち切りより優先する。
-        match self.incomplete {
-            None => self.incomplete = Some(reason),
-            Some(ScanIncompleteReason::StructureUnresolved) => {}
-            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
-                self.incomplete = Some(reason);
-            }
-            Some(_) => {}
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
     /// レコードを1件追加する。上限に達していたら未完を立てて false。
@@ -362,6 +359,10 @@ impl Walker {
 
     /// 走査の終了処理。対象ストリームのコメントに到達できなかった場合は未完。
     fn finish(&mut self) {
+        if self.stopped_by_limit {
+            // 上限で止めた場合、未到達ストリームを構造未解決にしない。
+            return;
+        }
         let unreached = self.streams.iter().any(|(_, state)| {
             if state.done {
                 return false;
@@ -576,6 +577,7 @@ mod tests {
             records: Vec::new(),
             incomplete: None,
             record_limit_reached: false,
+            stopped_by_limit: false,
             streams: Vec::new(),
             stream_index: std::collections::HashMap::new(),
             next_stream_index: 0,
@@ -673,6 +675,34 @@ mod tests {
             .records
             .iter()
             .any(|record| record.body.as_ref() == "kept"));
+    }
+
+    #[test]
+    fn mark_priority_and_limit_stop_do_not_mark_unreached_streams_as_unresolved() {
+        let mut walker = new_walker();
+        walker.mark(ScanIncompleteReason::LimitReached);
+        walker.mark(ScanIncompleteReason::StructureUnresolved);
+        assert_eq!(
+            walker.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+
+        let mut walker = new_walker();
+        let head = opus_head();
+        feed_packet(&mut walker, 0x3000, 0x02, &head);
+        walker.stopped_by_limit = true;
+        walker.mark(ScanIncompleteReason::LimitReached);
+        walker.finish();
+        assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        let mut eof_walker = new_walker();
+        let head = opus_head();
+        feed_packet(&mut eof_walker, 0x3000, 0x02, &head);
+        eof_walker.finish();
+        assert_eq!(
+            eof_walker.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     #[test]

@@ -113,6 +113,27 @@ impl ScanIncompleteReason {
     }
 }
 
+/// 未完理由の優先順位を統一的に合成する。
+/// 構造の未解決 > 上限打ち切り > フォールバック失敗。
+pub(crate) fn merge_incomplete(
+    current: Option<ScanIncompleteReason>,
+    next: Option<ScanIncompleteReason>,
+) -> Option<ScanIncompleteReason> {
+    fn rank(reason: ScanIncompleteReason) -> u8 {
+        match reason {
+            ScanIncompleteReason::StructureUnresolved => 3,
+            ScanIncompleteReason::LimitReached => 2,
+            ScanIncompleteReason::FallbackNotFound => 1,
+        }
+    }
+    match (current, next) {
+        (Some(a), Some(b)) => Some(if rank(b) > rank(a) { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScanOutcome {
     /// 未対応形式では None。
@@ -1622,4 +1643,37 @@ mod scan_file_tests {
         ));
     }
 
+}
+
+#[cfg(test)]
+mod incomplete_priority_tests {
+    use super::merge_incomplete;
+    use super::ScanIncompleteReason::{FallbackNotFound, LimitReached, StructureUnresolved};
+
+    #[test]
+    fn incomplete_reason_priority_is_structure_then_limit_then_fallback() {
+        assert_eq!(
+            merge_incomplete(Some(LimitReached), Some(StructureUnresolved)),
+            Some(StructureUnresolved)
+        );
+        assert_eq!(
+            merge_incomplete(Some(StructureUnresolved), Some(LimitReached)),
+            Some(StructureUnresolved)
+        );
+        assert_eq!(
+            merge_incomplete(Some(FallbackNotFound), Some(LimitReached)),
+            Some(LimitReached)
+        );
+        assert_eq!(
+            merge_incomplete(Some(LimitReached), Some(FallbackNotFound)),
+            Some(LimitReached)
+        );
+        assert_eq!(
+            merge_incomplete(Some(FallbackNotFound), Some(StructureUnresolved)),
+            Some(StructureUnresolved)
+        );
+        assert_eq!(merge_incomplete(None, Some(LimitReached)), Some(LimitReached));
+        assert_eq!(merge_incomplete(Some(FallbackNotFound), None), Some(FallbackNotFound));
+        assert_eq!(merge_incomplete(None, None), None);
+    }
 }

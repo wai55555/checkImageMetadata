@@ -105,15 +105,7 @@ impl Walker {
     }
 
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        // 構造の未解決を上限打ち切りより優先する。
-        match self.incomplete {
-            None => self.incomplete = Some(reason),
-            Some(ScanIncompleteReason::StructureUnresolved) => {}
-            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
-                self.incomplete = Some(reason);
-            }
-            Some(_) => {}
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
     fn tick(&mut self) -> bool {

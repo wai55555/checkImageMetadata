@@ -69,9 +69,44 @@ pub(crate) struct DetailTokens {
     sanitized: bool,
 }
 
+/// 1 ブロック内でレコードごとに複製するキー・detail トークンの総バイト上限。
+pub(crate) const MAX_KEY_CLONE_BYTES: usize = 64 * 1024 * 1024;
+
+/// レコード複製予算。ブロック全体で共有し、最初の 1 レコードだけは上限超過でも
+/// 保持する例外（コスト 0 のレコードも 1 件として例外を消費する）。
+#[derive(Clone, Copy)]
+pub(crate) struct CloneBudget {
+    remaining: usize,
+    any: bool,
+}
+
+impl CloneBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: MAX_KEY_CLONE_BYTES,
+            any: false,
+        }
+    }
+
+    /// コストを課せるか判定し、課せたら予算を消費して true を返す。
+    pub(crate) fn try_charge(&mut self, cost: usize) -> bool {
+        let allowed = cost <= self.remaining || !self.any;
+        if allowed {
+            self.any = true;
+            self.remaining = self.remaining.saturating_sub(cost);
+        }
+        allowed
+    }
+}
+
 impl DetailTokens {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// 複製時に保持されるトークン文字列の総バイト数。
+    pub(crate) fn byte_len(&self) -> usize {
+        self.tokens.iter().map(String::len).sum()
     }
 
     /// 既に組み立て済みのトークン（`origin=...` 等）をそのまま足す。

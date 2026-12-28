@@ -14,17 +14,13 @@ use std::io::Read;
 use flate2::read::ZlibDecoder;
 
 use crate::av_keys;
-use crate::extract::ScanIncompleteReason;
-use crate::record::{DetailTokens, RecordView, Source};
+use crate::extract::{merge_incomplete, ScanIncompleteReason};
+use crate::record::{CloneBudget, DetailTokens, RecordView, Source};
 
 /// メタデータブロック1個の上限（タグ全体）。§6.4.0。
 pub(crate) const MAX_TAG_BYTES: usize = 64 * 1024 * 1024;
 /// 単一タグ値の上限（解凍後の値もここに収める）。§6.4.0。
 pub(crate) const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
-/// 1 フレーム内でレコードごとに複製する label/keyword の総バイト数上限。
-/// 値ごとにキー文字列を複製するため、長い description の複数値フレームで
-/// 複製が件数上限まで増えても、ここで打ち切って有界にする。
-const MAX_KEY_CLONE_BYTES: usize = MAX_VALUE_BYTES;
 /// ブロックあたりのタグ件数上限。§6.4.0。
 pub(crate) const MAX_RECORDS_PER_BLOCK: usize = 4096;
 
@@ -76,6 +72,13 @@ pub fn looks_like_mpeg_audio(bytes: &[u8]) -> bool {
 ///
 /// WAV / AIFF の `id3 `／`ID3 ` チャンクの中身もこの関数へ渡せる。
 pub fn scan(bytes: &[u8]) -> Id3Scan {
+    let mut budget = CloneBudget::new();
+    scan_with_budget(bytes, &mut budget)
+}
+
+/// 同一ファイル内の複数タグ（RIFF/AIFF の複数 `id3 ` チャンク、MP3 の先頭＋末尾等）で
+/// レコード複製予算を共有するための内部入口。
+pub(crate) fn scan_with_budget(bytes: &[u8], budget: &mut CloneBudget) -> Id3Scan {
     let mut out = Id3Scan {
         records: Vec::new(),
         incomplete: None,
@@ -104,7 +107,7 @@ pub fn scan(bytes: &[u8]) -> Id3Scan {
     {
         payload_end = tag_end - 10;
     }
-    scan_tag(&bytes[HEADER_LEN..payload_end], bytes[3], bytes[5], &mut out);
+    scan_tag(&bytes[HEADER_LEN..payload_end], bytes[3], bytes[5], &mut out, budget);
     out
 }
 
@@ -116,25 +119,20 @@ pub fn scan_mp3(bytes: &[u8]) -> Id3Scan {
         records: Vec::new(),
         incomplete: None,
     };
+    let mut budget = CloneBudget::new();
     if starts_with_tag(bytes) {
-        let tag = scan(bytes);
+        let tag = scan_with_budget(bytes, &mut budget);
         out.records.extend(tag.records);
-        if let Some(reason) = tag.incomplete {
-            out.incomplete = Some(reason);
-        }
+        out.incomplete = merge_incomplete(out.incomplete, tag.incomplete);
     }
     // 末尾のフッタ（`3DI`）を見た場合だけ、直前のタグをもう1つ読む。
     // 求めた開始位置が先頭タグの範囲内なら、同じタグを二重に読まない。
     if let Some(start) = tail_tag_start(bytes) {
         let leading_end = tag_len(bytes).unwrap_or(0);
         if start >= leading_end {
-            let tag = scan(&bytes[start..]);
+            let tag = scan_with_budget(&bytes[start..], &mut budget);
             out.records.extend(tag.records);
-            if let Some(reason) = tag.incomplete {
-                if out.incomplete.is_none() {
-                    out.incomplete = Some(reason);
-                }
-            }
+            out.incomplete = merge_incomplete(out.incomplete, tag.incomplete);
         }
     }
     out
@@ -164,10 +162,13 @@ fn synchsafe(bytes: &[u8]) -> Option<usize> {
     Some(value)
 }
 
-fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
+fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan, budget: &mut CloneBudget) {
     // 2.2 のタグヘッダ圧縮フラグ（bit 6）は圧縮方式が未定義のため読まない。
     if major == 2 && flags & 0x40 != 0 {
-        out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+        out.incomplete = merge_incomplete(
+            out.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved),
+        );
         return;
     }
 
@@ -183,13 +184,17 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
     };
 
     let Some(cursor) = frames_start(payload, major, flags) else {
-        out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+        out.incomplete = merge_incomplete(
+            out.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved),
+        );
         return;
     };
 
     // 2.4 のフレーム単位非同期化は各フレームのデータで戻す。
     let per_frame_unsync = major == 4 && tag_unsynchronised;
     let mut records = Vec::new();
+    let mut first_budget = *budget;
     let first = walk_frames(
         payload,
         cursor,
@@ -197,12 +202,14 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
         per_frame_unsync,
         false,
         &mut records,
+        &mut first_budget,
     );
     // 2.4 でフレーム ID が妥当でなくなった場合は、通常バイナリ書きのタグを疑って
     // タグ全体を読み直す（1回だけ）。読み直しで実際に多くのフレームが取れたときだけ
     // 採用する。
     if major == 4 && first.result == Err(ScanIncompleteReason::StructureUnresolved) {
         let mut retry = Vec::new();
+        let mut retry_budget = *budget;
         let retried = walk_frames(
             payload,
             cursor,
@@ -210,6 +217,7 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
             per_frame_unsync,
             true,
             &mut retry,
+            &mut retry_budget,
         );
         // 2.4 の読み直しは第一歩行が失敗したときだけ走るため、フレーム数が同数でも
         // レコード数（複数値の分割数）が増えるなら採用する。
@@ -218,8 +226,12 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
                 || (retried.frames == first.frames && retry.len() > records.len()))
         {
             // 復旧経路（読み直し）で回収したため、未完として返す（§6.4.6）。
+            *budget = retry_budget;
             out.records.extend(retry);
-            out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+            out.incomplete = merge_incomplete(
+                out.incomplete,
+                Some(ScanIncompleteReason::StructureUnresolved),
+            );
             return;
         }
     }
@@ -240,7 +252,16 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
         if first.result.is_err() || mislanded {
             if let Some(stored_cursor) = frames_start(raw, major, flags) {
                 let mut retry = Vec::new();
-                let retried = walk_frames(raw, stored_cursor, major, true, false, &mut retry);
+                let mut retry_budget = *budget;
+                let retried = walk_frames(
+                    raw,
+                    stored_cursor,
+                    major,
+                    true,
+                    false,
+                    &mut retry,
+                    &mut retry_budget,
+                );
                 // 格納側にも対称の誤着地条件を課す。格納側がパディングで止まった
                 // 場合は残りが全 0 のときだけ採用し、非 0 バイトが残るなら格納側の
                 // 解釈も誤着地なので採用しない。末尾までちょうど歩けた場合は従来どおり
@@ -249,13 +270,18 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
                     && raw[retried.end..].iter().any(|byte| *byte != 0);
                 if retried.result.is_ok() && !stored_mislanded && retried.frames > first.frames {
                     // 復旧経路（格納長での読み直し）で回収したため、未完として返す。
+                    *budget = retry_budget;
                     out.records.extend(retry);
-                    out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
+                    out.incomplete = merge_incomplete(
+                        out.incomplete,
+                        Some(ScanIncompleteReason::StructureUnresolved),
+                    );
                     return;
                 }
             }
         }
     }
+    *budget = first_budget;
     out.records.extend(records);
     let mut reason = first.result.err();
     if mislanded {
@@ -265,7 +291,7 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
     // フレーム単位の未完（圧縮上限・zlib 破損・DLI 不正・キー複製上限）。
     reason = merge_incomplete(reason, first.frame_incomplete);
     if let Some(reason) = reason {
-        out.incomplete = Some(reason);
+        out.incomplete = merge_incomplete(out.incomplete, Some(reason));
     }
 }
 
@@ -295,20 +321,6 @@ fn frames_start(buf: &[u8], major: u8, flags: u8) -> Option<usize> {
     Some(cursor)
 }
 
-/// 未完理由の合成。構造の未解決を上限打ち切りより優先する。
-fn merge_incomplete(
-    current: Option<ScanIncompleteReason>,
-    next: Option<ScanIncompleteReason>,
-) -> Option<ScanIncompleteReason> {
-    if current == Some(ScanIncompleteReason::StructureUnresolved)
-        || next == Some(ScanIncompleteReason::StructureUnresolved)
-    {
-        Some(ScanIncompleteReason::StructureUnresolved)
-    } else {
-        current.or(next)
-    }
-}
-
 /// フレーム列の歩行結果。
 struct WalkOutcome {
     /// 歩けたフレーム数。
@@ -331,6 +343,7 @@ struct WalkOutcome {
 ///
 /// 再同期の採用判定はレコード数ではなくフレーム数で比べる（1 フレームが複数レコードを
 /// 持つタグでも比較が壊れない）。終了位置と終了種別は証拠ゲートの判定に使う。
+#[allow(clippy::too_many_arguments)]
 fn walk_frames(
     payload: &[u8],
     mut cursor: usize,
@@ -338,12 +351,10 @@ fn walk_frames(
     unsync_frame: bool,
     plain_sizes: bool,
     records: &mut Vec<RecordView<'static>>,
+    budget: &mut CloneBudget,
 ) -> WalkOutcome {
     let mut frames = 0usize;
     let mut frame_incomplete: Option<ScanIncompleteReason> = None;
-    // label/keyword 複製上限はタグ（ブロック）全体で数える。
-    let mut key_clone_remaining = MAX_KEY_CLONE_BYTES;
-    let mut key_clone_any = false;
     while cursor < payload.len() {
         // パディング（全 0）はタグの終端。上限判定より先に判定する
         // （4096 件ちょうど＋パディングを上限超過と誤認しない）。
@@ -370,17 +381,9 @@ fn walk_frames(
         // 残り枠 + 1 件までしか生成させない（複数値フレームでも上限超過を検出でき、
         // 上限を超えるレコードを大量に生成しない）。
         let remaining = MAX_RECORDS_PER_BLOCK - records.len();
-        let (frame_records, frame_reason) = frame_records(
-            &frame,
-            major,
-            unsync_frame,
-            remaining + 1,
-            &mut key_clone_remaining,
-            &mut key_clone_any,
-        );
-        if frame_incomplete.is_none() {
-            frame_incomplete = frame_reason;
-        }
+        let (frame_records, frame_reason) =
+            frame_records(&frame, major, unsync_frame, remaining + 1, budget);
+        frame_incomplete = merge_incomplete(frame_incomplete, frame_reason);
         let overflow = frame_records.len() > remaining;
         for record in frame_records.into_iter().take(remaining) {
             records.push(record);
@@ -540,6 +543,29 @@ fn frame_label(id: [u8; 4]) -> String {
         .map_or_else(|| "ID3v2 Frame".to_owned(), |entry| entry.label.to_owned())
 }
 
+fn budgeted_presence(
+    keyword: String,
+    tokens: DetailTokens,
+    budget: &mut CloneBudget,
+    reason: Option<ScanIncompleteReason>,
+) -> (Vec<RecordView<'static>>, Option<ScanIncompleteReason>) {
+    let cost = "ID3v2 Frame"
+        .len()
+        .saturating_add(keyword.len())
+        .saturating_add(tokens.byte_len());
+    if budget.try_charge(cost) {
+        (
+            vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
+            reason,
+        )
+    } else {
+        (
+            Vec::new(),
+            merge_incomplete(reason, Some(ScanIncompleteReason::LimitReached)),
+        )
+    }
+}
+
 /// 1フレーム分のレコード（2.4 の複数値は値ごとに別レコード）と、フレーム単位で
 /// 立てる未完理由（圧縮フレームの上限超過・zlib 破損・DLI 不正・キー複製上限。
 /// 記録は存在レコードとして残す）。
@@ -548,8 +574,7 @@ fn frame_records(
     major: u8,
     unsync_frame: bool,
     max_values: usize,
-    key_clone_remaining: &mut usize,
-    key_clone_any: &mut bool,
+    budget: &mut CloneBudget,
 ) -> (Vec<RecordView<'static>>, Option<ScanIncompleteReason>) {
     let id = normalized_id(frame.id);
     let keyword = frame_keyword(frame.id);
@@ -581,10 +606,7 @@ fn frame_records(
             }
         }
         tokens.push_number("bytes", frame.data.len() as u64);
-        return (
-            vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
-            reason,
-        );
+        return budgeted_presence(keyword, tokens, budget, reason);
     }
     let compressed = match major {
         3 => frame.format_flags & 0x80 != 0,
@@ -608,8 +630,10 @@ fn frame_records(
         if declared_uncompressed.is_some_and(|value| value > limit as u64) {
             tokens.push_number("bytes", payload_slice.len() as u64);
             tokens.push_token("compressed");
-            return (
-                vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
+            return budgeted_presence(
+                keyword,
+                tokens,
+                budget,
                 fields_incomplete.or(Some(ScanIncompleteReason::LimitReached)),
             );
         }
@@ -621,16 +645,20 @@ fn frame_records(
             Err(InflateError::LimitReached) => {
                 tokens.push_number("bytes", payload_slice.len() as u64);
                 tokens.push_token("compressed");
-                return (
-                    vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
+                return budgeted_presence(
+                    keyword,
+                    tokens,
+                    budget,
                     fields_incomplete.or(Some(ScanIncompleteReason::LimitReached)),
                 );
             }
             Err(InflateError::InvalidData) => {
                 tokens.push_number("bytes", payload_slice.len() as u64);
                 tokens.push_token("compressed");
-                return (
-                    vec![record_for("ID3v2 Frame", keyword, String::new(), tokens)],
+                return budgeted_presence(
+                    keyword,
+                    tokens,
+                    budget,
                     fields_incomplete.or(Some(ScanIncompleteReason::StructureUnresolved)),
                 );
             }
@@ -648,18 +676,19 @@ fn frame_records(
     let keyword = decoded.keyword.unwrap_or(keyword);
     // 値ごとに label/keyword を複製するため、複製総バイト数にも上限を設ける
     // （長い description の複数値フレームで無制限に増やさない）。
-    let per_record_cost = decoded.label.len().saturating_add(keyword.len());
+    let per_record_cost = decoded
+        .label
+        .len()
+        .saturating_add(keyword.len())
+        .saturating_add(all.byte_len());
     let mut key_truncated = false;
     let mut records = Vec::new();
     for body in decoded.bodies {
-        // ブロック全体の複製予算。最初の 1 レコードだけは上限超過でも保持する例外。
-        let allowed = per_record_cost <= *key_clone_remaining || !*key_clone_any;
-        if !allowed {
+        // ブロック全体の複製予算（label/keyword と detail トークンを算入）。
+        if !budget.try_charge(per_record_cost) {
             key_truncated = true;
             break;
         }
-        *key_clone_any = true;
-        *key_clone_remaining = key_clone_remaining.saturating_sub(per_record_cost);
         records.push(record_for_owned(
             decoded.label.clone(),
             keyword.clone(),
@@ -1884,8 +1913,9 @@ mod tests {
             frames.extend_from_slice(&frame);
         }
         let scan = scan(&tag(3, 0, &frames));
-        assert_eq!(scan.records.len(), 4);
-        assert_eq!(bodies(&scan), ["v0", "v1", "v0", "v1"]);
+        // detail トークン（uncompressed-bytes 等）も複製コストに算入されるため 3 件。
+        assert_eq!(scan.records.len(), 3);
+        assert_eq!(bodies(&scan), ["v0", "v1", "v0"]);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
@@ -1910,9 +1940,9 @@ mod tests {
         assert_eq!(exact.records.len(), 16);
         assert_eq!(exact.incomplete, None);
 
-        // description が空なら複製コスト 0。件数上限まで完了する。
-        let empty_desc = scan(&tag(3, 0, &build("", 10)));
-        assert_eq!(empty_desc.records.len(), 10);
+        // description が空なら複製コスト 0。件数上限ちょうど（4096 件）まで完了する。
+        let empty_desc = scan(&tag(3, 0, &build("", 4096)));
+        assert_eq!(empty_desc.records.len(), 4096);
         assert_eq!(empty_desc.incomplete, None);
         assert!(empty_desc
             .records
@@ -2138,6 +2168,198 @@ mod tests {
         assert_eq!(truncated_scan.records.len(), 1);
         assert_eq!(
             truncated_scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn compressed_comm_and_priv_detail_tokens_count_toward_budget() {
+        // COMM の desc= トークン（8 MiB）を複製する圧縮フレームを 10 個並べる。
+        let description = "d".repeat(8 * 1024 * 1024);
+        let mut decompressed = vec![0u8, b'e', b'n', b'g'];
+        decompressed.extend_from_slice(description.as_bytes());
+        decompressed.push(0x00);
+        decompressed.extend_from_slice(b"body");
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&decompressed).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut payload = (decompressed.len() as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(&compressed);
+        let comm = frame_v23(b"COMM", 0x80, &payload);
+        let mut frames = Vec::new();
+        for _ in 0..10 {
+            frames.extend_from_slice(&comm);
+        }
+        let comm_scan = scan(&tag(3, 0, &frames));
+        assert_eq!(comm_scan.records.len(), 7);
+        assert_eq!(comm_scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert!(comm_scan
+            .records
+            .iter()
+            .all(|record| record.body == "body"
+                && record.keyword.as_deref() == Some("COMM")
+                && record.detail.as_deref().is_some_and(|detail| detail.contains("desc="))));
+
+        // PRIV の owner= トークン（8 MiB）を複製する圧縮フレームを 10 個並べる。
+        let owner = "o".repeat(8 * 1024 * 1024);
+        let mut decompressed = owner.as_bytes().to_vec();
+        decompressed.push(0x00);
+        decompressed.push(b'x');
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&decompressed).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut payload = (decompressed.len() as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(&compressed);
+        let priv_frame = frame_v23(b"PRIV", 0x80, &payload);
+        let mut frames = Vec::new();
+        for _ in 0..10 {
+            frames.extend_from_slice(&priv_frame);
+        }
+        let priv_scan = scan(&tag(3, 0, &frames));
+        assert_eq!(priv_scan.records.len(), 7);
+        assert_eq!(priv_scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert!(priv_scan.records.iter().all(|record| record.body.is_empty()
+            && record.keyword.as_deref() == Some("PRIV")
+            && record.detail.as_deref().is_some_and(|detail| detail.contains("owner="))));
+    }
+
+    #[test]
+    fn mp3_leading_and_tail_tags_share_the_clone_budget() {
+        let description = "d".repeat(4 * 1024 * 1024);
+        let mut payload = vec![0x00u8];
+        payload.extend_from_slice(description.as_bytes());
+        payload.push(0x00);
+        for index in 0..8 {
+            if index > 0 {
+                payload.push(0x00);
+            }
+            payload.push(b'v');
+        }
+        let leading = tag(3, 0, &frame_v23(b"TXXX", 0, &payload));
+        let tail = tag(3, 0, &frame_v23(b"TXXX", 0, &[0x00, b'p', 0x00, b't']));
+        let mut footer = b"3DI\x04\x00".to_vec();
+        footer.push(0x00);
+        footer.extend_from_slice(&synchsafe(tail.len()));
+        let mut file = leading.clone();
+        file.extend_from_slice(&tail);
+        file.extend_from_slice(&footer);
+        let scan = scan_mp3(&file);
+        // 先頭タグ 8 値で予算 64 MiB をちょうど使い切るため、末尾タグのレコードは拒否される。
+        assert_eq!(scan.records.len(), 8);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn budget_rejection_continues_walking_and_keeps_zero_cost_records() {
+        let description = "d".repeat(2 * 1024 * 1024);
+        let build = |desc: &str, values: usize| {
+            let mut payload = vec![0x00u8];
+            payload.extend_from_slice(desc.as_bytes());
+            payload.push(0x00);
+            for index in 0..values {
+                if index > 0 {
+                    payload.push(0x00);
+                }
+                payload.push(b'v');
+            }
+            frame_v23(b"TXXX", 0, &payload)
+        };
+        let frames = [
+            build(&description, 16),
+            build(&description, 2),
+            build("", 1),
+        ]
+        .concat();
+        let scan = scan(&tag(3, 0, &frames));
+        // 予算超過後も走査を続け、コスト 0 のレコードは保持する。
+        assert_eq!(scan.records.len(), 17);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        let last = scan.records.last().unwrap();
+        assert_eq!(last.body, "v");
+        assert_eq!(last.keyword.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn presence_and_zero_cost_records_consume_the_first_record_exception() {
+        // 存在レコード（暗号化）が先にあると、後続の巨大レコードは例外を使えない。
+        let huge = "d".repeat(33 * 1024 * 1024);
+        let mut payload = vec![0x00u8];
+        payload.extend_from_slice(huge.as_bytes());
+        payload.push(0x00);
+        payload.extend_from_slice(b"v\0v");
+        let frames = [
+            frame_v23(b"TIT2", 0x40, b"cipher"),
+            frame_v23(b"TXXX", 0, &payload),
+        ]
+        .concat();
+        let presence_scan = scan(&tag(3, 0, &frames));
+        assert_eq!(presence_scan.records.len(), 1);
+        assert_eq!(presence_scan.records[0].keyword.as_deref(), Some("TIT2"));
+        assert_eq!(presence_scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        // コスト 0 のレコードも例外を消費する。
+        let frames = [
+            frame_v23(b"TXXX", 0, &[0x00, 0x00, b'v']),
+            frame_v23(b"TXXX", 0, &payload),
+        ]
+        .concat();
+        let zero_scan = scan(&tag(3, 0, &frames));
+        assert_eq!(zero_scan.records.len(), 1);
+        assert_eq!(zero_scan.records[0].body, "v");
+        assert_eq!(zero_scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn incomplete_reason_merges_across_frames_and_tag_truncation() {
+        // フレーム間: 上限超過 → DLI 不正で構造未解決を優先。
+        let mut limit_payload = ((MAX_VALUE_BYTES + 1) as u32).to_be_bytes().to_vec();
+        limit_payload.extend_from_slice(b"x");
+        let frames = [
+            frame_v24(b"TIT2", 0x08, &limit_payload),
+            frame_v24(b"TIT2", 0x01, &[0x80, 0, 0, 0]),
+        ]
+        .concat();
+        let frame_scan = scan(&tag(4, 0, &frames));
+        assert_eq!(
+            frame_scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+
+        // タグ切り詰め（構造未解決）＋件数上限（LimitReached）→ 構造未解決。
+        let mut body = Vec::new();
+        let one = frame_v23(b"TIT2", 0, &text(3, b"a"));
+        for _ in 0..4097 {
+            body.extend_from_slice(&one);
+        }
+        let declared = body.len() + 100;
+        let mut file = b"ID3\x03\x00\x00".to_vec();
+        file.extend_from_slice(&synchsafe(declared));
+        file.extend_from_slice(&body);
+        let tag_scan = scan(&file);
+        assert_eq!(tag_scan.records.len(), 4096);
+        assert_eq!(
+            tag_scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn tail_tags_merge_limit_and_structure_reasons() {
+        let mut limit_payload = ((MAX_VALUE_BYTES + 1) as u32).to_be_bytes().to_vec();
+        limit_payload.extend_from_slice(b"x");
+        let leading = tag(3, 0, &frame_v23(b"TIT2", 0x80, &limit_payload));
+        let tail = tag(4, 0, &frame_v24(b"TIT2", 0x01, &[0x80, 0, 0, 0]));
+        let mut footer = b"3DI\x04\x00".to_vec();
+        footer.push(0x00);
+        footer.extend_from_slice(&synchsafe(tail.len()));
+        let mut file = leading.clone();
+        file.extend_from_slice(&tail);
+        file.extend_from_slice(&footer);
+        let scan = scan_mp3(&file);
+        assert_eq!(
+            scan.incomplete,
             Some(ScanIncompleteReason::StructureUnresolved)
         );
     }

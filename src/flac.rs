@@ -192,15 +192,7 @@ struct Walker {
 
 impl Walker {
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        // 構造の未解決を上限打ち切りより優先する。
-        match self.incomplete {
-            None => self.incomplete = Some(reason),
-            Some(ScanIncompleteReason::StructureUnresolved) => {}
-            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
-                self.incomplete = Some(reason);
-            }
-            Some(_) => {}
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
     /// レコードを1件追加する。上限に達していたら未完（上限打ち切り）を立てて false。

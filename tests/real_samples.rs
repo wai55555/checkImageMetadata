@@ -430,6 +430,24 @@ fn fixture_directory_and_readme_match_the_recorded_table() {
     assert_eq!(names, expected_names);
 
     let readme = std::fs::read_to_string(directory.join("README.md")).expect("read fixture README");
+    let mut readme_names: Vec<String> = Vec::new();
+    for line in readme.lines() {
+        if let Some(rest) = line.strip_prefix("| `") {
+            if let Some((name, _)) = rest.split_once('`') {
+                readme_names.push(name.to_owned());
+            }
+        }
+    }
+    readme_names.sort();
+    let mut expected_table_names: Vec<String> = FIXTURE_FILES
+        .iter()
+        .map(|(name, _, _)| (*name).to_owned())
+        .collect();
+    expected_table_names.sort();
+    assert_eq!(
+        readme_names, expected_table_names,
+        "README table rows must match the fixture list exactly"
+    );
     for (name, expected_len, expected_crc) in FIXTURE_FILES {
         let prefix = format!("| `{name}`");
         let rows: Vec<&str> = readme

@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use crate::av_keys;
 use crate::extract::{Format, ScanIncompleteReason};
-use crate::record::{self, DetailTokens, RecordView, Source};
+use crate::record::{self, CloneBudget, DetailTokens, RecordView, Source};
 
 /// メタデータブロック1個の上限（`Tags` 要素全体）。§6.4.0。
 const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
@@ -304,6 +304,8 @@ struct Walker<'a> {
     /// 解析済み `Tags` 要素の開始位置（SeekHead ジャンプとの二重読み防止）。
     parsed_tags: Vec<usize>,
     segment_data_start: usize,
+    /// 現在の `Tags` 要素内でレコード複製（label/keyword/detail トークン）に使う予算。
+    tag_clone_budget: CloneBudget,
 }
 
 impl<'a> Walker<'a> {
@@ -318,6 +320,7 @@ impl<'a> Walker<'a> {
             parsed_tags: Vec::new(),
             segment_data_start: 0,
             segment_data_end: 0,
+            tag_clone_budget: CloneBudget::new(),
         }
     }
 
@@ -331,15 +334,7 @@ impl<'a> Walker<'a> {
     }
 
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        // 構造の未解決を上限打ち切りより優先する。
-        match self.incomplete {
-            None => self.incomplete = Some(reason),
-            Some(ScanIncompleteReason::StructureUnresolved) => {}
-            Some(_) if reason == ScanIncompleteReason::StructureUnresolved => {
-                self.incomplete = Some(reason);
-            }
-            Some(_) => {}
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
     fn cover(&mut self, start: usize, end: usize) {
@@ -622,6 +617,7 @@ impl<'a> Walker<'a> {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
+        self.tag_clone_budget = CloneBudget::new();
         let mut cursor = start;
         let mut emitted = 0usize;
         while cursor < end {
@@ -808,12 +804,7 @@ impl<'a> Walker<'a> {
 
         if let Some(name) = name {
             if text.is_some() || binary_len.is_some() {
-                if *emitted >= MAX_TAGS_PER_BLOCK {
-                    self.mark(ScanIncompleteReason::LimitReached);
-                    return;
-                }
-                *emitted += 1;
-                self.emit_tag(&name, text.as_deref(), binary_len, target);
+                self.emit_tag(&name, text.as_deref(), binary_len, target, emitted);
             }
         }
 
@@ -828,6 +819,7 @@ impl<'a> Walker<'a> {
         text: Option<&[u8]>,
         binary_len: Option<usize>,
         target: &TargetInfo,
+        emitted: &mut usize,
     ) {
         let entry = av_keys::lookup_ignore_ascii_case(name);
         let label = entry.map_or(name, |entry| entry.label).to_owned();
@@ -845,6 +837,15 @@ impl<'a> Walker<'a> {
                 String::new()
             }
         };
+        let clone_cost = label
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(tokens.byte_len());
+        if *emitted >= MAX_TAGS_PER_BLOCK || !self.tag_clone_budget.try_charge(clone_cost) {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return;
+        }
+        *emitted += 1;
         self.push_record(RecordView {
             source: Source::MatroskaTag,
             label: Cow::Owned(label),
@@ -1763,6 +1764,26 @@ mod tests {
         let scan = scan(&webm(&segment)).expect("matroska");
         assert_eq!(scan.records.len(), 4096);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn long_target_type_counts_toward_the_clone_budget() {
+        let target_type = "T".repeat(8 * 1024 * 1024);
+        let mut tag_payload =
+            element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));
+        for index in 0..10 {
+            tag_payload.extend_from_slice(&simple_tag("K", &format!("v{index}")));
+        }
+        let segment = tags(&tag(&tag_payload));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        // target-type= トークン（8 MiB）をレコードごとに複製するため 7 件で打ち切り。
+        assert_eq!(scan.records.len(), 7);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        assert_eq!(bodies(&scan), ["v0", "v1", "v2", "v3", "v4", "v5", "v6"]);
+        assert!(scan.records[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("target-type=")));
     }
 
     #[test]
