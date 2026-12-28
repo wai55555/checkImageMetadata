@@ -743,8 +743,10 @@ impl<'a> Walker<'a> {
     /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
     /// 呼び出し側が項ごとに複数レコードを作る（§6.4.1）。
     fn emit_value(&mut self, key: ItemKey, data: &DataValue) {
-        // 不変条件: handle_ilst の block_active=true 内からのみ呼ばれる。件数上限は
-        // block_active に依存せず常に判定する（release でもゲートが外れない）。
+        debug_assert!(self.block_active, "emit_value is only called inside handle_ilst");
+        // 不変条件: handle_ilst の block_active=true 内からのみ呼ばれる。件数上限の
+        // 判定は block_active に依存せず常に実行する（block_records の増分は
+        // push_record の block_active 条件内なので、経路保証は debug_assert で確認）。
         if self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
@@ -775,6 +777,10 @@ impl<'a> Walker<'a> {
         freetext_mean: Option<&str>,
         mean_info: Option<MeanInfo>,
     ) {
+        debug_assert!(
+            self.block_active,
+            "emit_value_precomputed is only called inside handle_ilst"
+        );
         // 不変条件: handle_ilst の block_active=true 内からのみ呼ばれる。
         if self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
@@ -954,7 +960,17 @@ impl<'a> Walker<'a> {
             if &atom.kind != b"moov" {
                 continue;
             }
-            if !children_are_consistent(self.bytes, atom.start + atom.header_len, atom.end) {
+            if !children_are_consistent(
+                self.bytes,
+                atom.start + atom.header_len,
+                atom.end,
+                &mut self.steps,
+            ) {
+                if self.steps >= MAX_ATOM_STEPS {
+                    // 検証歩数上限に達したら候補探索を打ち切り、上限打ち切りとする。
+                    self.mark(ScanIncompleteReason::LimitReached);
+                    return;
+                }
                 continue;
             }
             self.unproven = true;
@@ -1191,10 +1207,20 @@ fn is_hdlr(bytes: &[u8], offset: usize, end: usize) -> bool {
 }
 
 /// `moov` 候補の直下の子 atom がサイズ整合で並んでいるかを見る。
-fn children_are_consistent(bytes: &[u8], start: usize, end: usize) -> bool {
+fn children_are_consistent(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    steps: &mut usize,
+) -> bool {
     let mut cursor = start;
     let mut count = 0usize;
     while cursor < end {
+        // 検証歩数もファイル全体の atom 歩数予算に課金する。
+        if *steps >= MAX_ATOM_STEPS {
+            return false;
+        }
+        *steps += 1;
         let Some(atom) = read_atom(bytes, cursor, end, false) else {
             return false;
         };
@@ -2381,6 +2407,48 @@ mod tests {
     }
 
     #[test]
+    fn block_count_rejection_does_not_charge_clone_budget() {
+        let key1 = "a".repeat(4000);
+        let key2 = "b".repeat(17_169_000);
+        let small_items: Vec<Vec<u8>> = (0..4097)
+            .map(|_| mdta_item(1, vec![data_atom(1, b"v")]))
+            .collect();
+        let item2 = mdta_item(2, vec![data_atom(1, b"kept")]);
+        let children = vec![
+            keys_atom(&[key1.as_str(), key2.as_str()]),
+            ilst(small_items),
+            ilst(vec![item2]),
+        ];
+        let file = mp4(
+            b"isom",
+            vec![atom(b"moov", &atom(b"udta", &iso_meta(children)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        // ilst1 は 4096 件でブロック上限。4097 件目は課金されないため、2 つ目の ilst の
+        // 34,338,000 バイト（残り予算 34,340,864）が予算内で採用される。
+        assert_eq!(scan.records.len(), 4097);
+        assert_eq!(scan.records.last().unwrap().body, "kept");
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn fallback_children_validation_shares_step_budget() {
+        let free = atom(b"free", &[]);
+        let mut moov_payload = Vec::with_capacity(free.len() * (MAX_ATOM_STEPS + 1));
+        for _ in 0..MAX_ATOM_STEPS + 1 {
+            moov_payload.extend_from_slice(&free);
+        }
+        let moov = atom(b"moov", &moov_payload);
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(b"junk");
+        file.extend_from_slice(&moov);
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
     fn keys_limit_is_reported_incomplete() {
         // keys の件数上限（4096）。ilst は 1 項だけなので items 上限とは分離。
         let keys: Vec<String> = (1..=4097).map(|index| format!("key{index}")).collect();
@@ -2543,6 +2611,7 @@ mod tests {
         let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
         let file = mdta_file(&["prompt"], vec![freeform_item(&mean, "", datas)]);
         crate::av_keys::reset_normalize_calls();
+        crate::record::reset_sanitized_len_calls();
         let scan = scan(&file).expect("isobmff");
         assert!(scan.records.len() < 4097);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
@@ -2550,8 +2619,9 @@ mod tests {
             .records
             .iter()
             .all(|record| record.keyword.as_deref() == Some(mean.as_str())));
-        // keys 項 1 回＋freeform 項 1 回のみ。
+        // keys 項 1 回＋freeform 項 1 回のみ。サニタイズ後長も項ごとに 1 回だけ。
         assert_eq!(crate::av_keys::normalize_call_count(), 2);
+        assert_eq!(crate::record::sanitized_len_call_count(), 1);
     }
 
     fn fallback_mp4(meta: Vec<u8>) -> Vec<u8> {
@@ -2597,6 +2667,24 @@ mod tests {
         assert!(detail.starts_with("av-fallback-unproven;"), "{detail}");
     }
 
+
+    #[test]
+    fn ilst_fallback_marker_undercharge_is_detected_at_32769() {
+        // 1 件 = label/keyword 32726＋detail 22（country=10;language=12）＋印と区切り 21
+        // = 32769。64 MiB では 2047 件で打ち切られる（区切りを落とすと 32768 で 2048 件）。
+        let key = "k".repeat(16363);
+        let items: Vec<Vec<u8>> = (0..4096)
+            .map(|_| mdta_item(1, vec![data_atom_with_locale(1, 10, 12, b"v")]))
+            .collect();
+        let meta = iso_meta(vec![keys_atom(&[key.as_str()]), ilst(items)]);
+        let scan = scan(&fallback_mp4(meta)).expect("isobmff");
+        assert_eq!(scan.records.len(), 2047);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
     #[test]
     fn ilst_long_key_clone_budget_is_block_wide() {
         let key = "k".repeat(16 * 1024 * 1024);
@@ -2620,12 +2708,14 @@ mod tests {
         let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
         let file = mdta_file(&["prompt"], vec![freeform_item(&mean, "n", datas)]);
         crate::av_keys::reset_normalize_calls();
+        crate::record::reset_sanitized_len_calls();
         let scan = scan(&file).expect("isobmff");
         // 1 レコードの複製コストは mean 8 MiB＋"namespace=" と label/keyword 2 バイト分。
         assert_eq!(scan.records.len(), 7);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
         // 名前あり経路でも keys 項 1 回＋項の name 正規化 1 回のみ。
         assert_eq!(crate::av_keys::normalize_call_count(), 2);
+        assert_eq!(crate::record::sanitized_len_call_count(), 1);
     }
 
     #[test]

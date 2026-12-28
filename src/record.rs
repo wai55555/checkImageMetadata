@@ -154,8 +154,25 @@ impl DetailTokens {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SANITIZED_LEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_sanitized_len_calls() {
+    SANITIZED_LEN_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn sanitized_len_call_count() -> usize {
+    SANITIZED_LEN_CALLS.with(|calls| calls.get())
+}
+
 /// サニタイズ後の文字列長と、置換が起きたかを確保せずに返す。
 pub(crate) fn sanitized_len_and_changed(value: &str) -> (usize, bool) {
+    #[cfg(test)]
+    SANITIZED_LEN_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut len = 0usize;
     let mut changed = false;
     for character in value.chars() {
