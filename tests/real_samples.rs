@@ -432,6 +432,9 @@ fn fixture_directory_and_readme_match_the_recorded_table() {
     let readme = std::fs::read_to_string(directory.join("README.md")).expect("read fixture README");
     let mut readme_names: Vec<String> = Vec::new();
     for line in readme.lines() {
+        if line.trim_start().starts_with('|') && line != line.trim_start() {
+            panic!("indented README table row: {line}");
+        }
         if line.starts_with("| ファイル") || line.starts_with("|---") {
             continue;
         }
@@ -443,6 +446,12 @@ fn fixture_directory_and_readme_match_the_recorded_table() {
                 tail.starts_with(" | "),
                 "README table row must use canonical column layout: {line}"
             );
+            assert_eq!(
+                line.split(" | ").count(),
+                5,
+                "README table row must have 5 columns: {line}"
+            );
+            assert!(line.ends_with(" |"), "README table row must end with |: {line}");
             readme_names.push(name.to_owned());
         } else if line.starts_with('|') {
             panic!("non-canonical README table row: {line}");

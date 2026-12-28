@@ -744,7 +744,15 @@ impl<'a> Walker<'a> {
             cursor = element_end;
         }
         match (target_type, target_type_value) {
-            (Some(value), _) => TargetInfo::Type(value),
+            (Some(value), _) => {
+                // サニタイズ後長は Tag ごとに 1 回だけ計算してキャッシュする。
+                let (sanitized_len, changed) = sanitized_len_and_changed(&value);
+                TargetInfo::Type(SanitizedTargetType {
+                    value,
+                    sanitized_len,
+                    changed,
+                })
+            }
             (None, Some(value)) => TargetInfo::Value(value),
             (None, None) => TargetInfo::None,
         }
@@ -831,11 +839,11 @@ impl<'a> Walker<'a> {
         let mut token_sum = 0usize;
         let mut sanitized = false;
         match target {
-            TargetInfo::Type(value) => {
-                let (len, changed) = sanitized_len_and_changed(value);
+            TargetInfo::Type(target_type) => {
                 token_count += 1;
-                token_sum = token_sum.saturating_add("target-type=".len() + len);
-                sanitized |= changed;
+                token_sum = token_sum
+                    .saturating_add("target-type=".len() + target_type.sanitized_len);
+                sanitized |= target_type.changed;
             }
             TargetInfo::Value(value) => {
                 token_count += 1;
@@ -871,7 +879,9 @@ impl<'a> Walker<'a> {
         let label = entry.map_or(name, |entry| entry.label).to_owned();
         let mut tokens = DetailTokens::new();
         match target {
-            TargetInfo::Type(value) => tokens.push_value("target-type", value),
+            TargetInfo::Type(target_type) => {
+                tokens.push_value("target-type", &target_type.value)
+            }
             TargetInfo::Value(value) => tokens.push_number("target-type-value", *value),
             TargetInfo::None => {}
         }
@@ -946,8 +956,15 @@ fn decode_text(bytes: &[u8]) -> String {
 /// `Tag` の `Targets`。
 enum TargetInfo {
     None,
-    Type(String),
+    Type(SanitizedTargetType),
     Value(u64),
+}
+
+/// `TargetType` の文字列と、事前計算したサニタイズ後長。
+struct SanitizedTargetType {
+    value: String,
+    sanitized_len: usize,
+    changed: bool,
 }
 
 fn read_uint(payload: &[u8]) -> Option<u64> {
@@ -1844,10 +1861,10 @@ mod tests {
 
     #[test]
     fn clone_budget_first_exception_and_zero_cost() {
-        // 33 MiB の TargetType。1 件目は例外で保持し、2 件目で打ち切る。
-        let target_type = "T".repeat(33 * 1024 * 1024);
-        let mut payload = element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));
-        payload.extend_from_slice(&simple_tag("K", "v0"));
+        // 33 MiB の未登録名（label+keyword で 66 MiB/レコード > 64 MiB）＋小タグ。
+        // 1 件目だけが例外で保持され、2 件目は予算超過で棄却される。
+        let huge_name = "N".repeat(33 * 1024 * 1024);
+        let mut payload = simple_tag(&huge_name, "v0");
         payload.extend_from_slice(&simple_tag("K", "v1"));
         let segment = tags(&tag(&payload));
         let first_scan = scan(&webm(&segment)).expect("matroska");
@@ -1867,6 +1884,49 @@ mod tests {
             .records
             .iter()
             .all(|record| record.keyword.as_deref() == Some("")));
+    }
+
+    #[test]
+    fn clone_budget_zero_cost_consumes_exception_and_survives_exhaustion() {
+        // コスト 0 のレコードが初回例外を消費するため、後続の 66 MiB レコードは拒否。
+        let huge_name = "N".repeat(33 * 1024 * 1024);
+        let segment = tags(
+            &[
+                tag(&simple_tag("", "zero")),
+                tag(&simple_tag(&huge_name, "v")),
+            ]
+            .concat(),
+        );
+        let scan_zero_first = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&scan_zero_first), ["zero"]);
+        assert_eq!(scan_zero_first.incomplete, Some(ScanIncompleteReason::LimitReached));
+
+        // 16 MiB 名（32 MiB/レコード）2 件で予算をちょうど使い切り、残 0 でも
+        // コスト 0 のレコードは生成できる。
+        let name = "N".repeat(16 * 1024 * 1024);
+        let mut payload = simple_tag(&name, "a");
+        payload.extend_from_slice(&simple_tag(&name, "b"));
+        payload.extend_from_slice(&simple_tag("", "zero"));
+        let segment = tags(&tag(&payload));
+        let zero_after = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&zero_after), ["a", "b", "zero"]);
+        assert_eq!(zero_after.incomplete, None);
+    }
+
+    #[test]
+    fn target_type_length_is_not_rescanned_for_rejected_tags() {
+        // 8 MiB の TargetType＋10000 SimpleTag。キャッシュなしでは TargetType 長の
+        // 全走査が 10000 回反復される規模。1 回計算なら即座に終わる。
+        let target_type = "T".repeat(8 * 1024 * 1024);
+        let mut payload =
+            element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));
+        for index in 0..10000 {
+            payload.extend_from_slice(&simple_tag("K", &format!("v{index}")));
+        }
+        let segment = tags(&tag(&payload));
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(scan.records.len(), 7);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     #[test]

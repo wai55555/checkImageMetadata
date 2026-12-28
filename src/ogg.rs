@@ -692,6 +692,7 @@ mod tests {
             file.extend_from_slice(&page(0x7777, 0x00, &lacing, &chunk));
         }
         let scan = scan(&file).expect("ogg");
+        assert_eq!(bodies(&scan), ["vendor", "a cat"]);
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
         assert_ne!(
             scan.incomplete,
@@ -728,6 +729,11 @@ mod tests {
             walker.incomplete,
             Some(ScanIncompleteReason::StructureUnresolved)
         );
+
+        let mut walker = new_walker();
+        walker.mark(ScanIncompleteReason::FallbackNotFound);
+        walker.mark(ScanIncompleteReason::LimitReached);
+        assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
 
         let mut walker = new_walker();
         let head = opus_head();

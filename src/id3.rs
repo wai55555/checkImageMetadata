@@ -711,7 +711,10 @@ fn frame_records(
     } else {
         None
     });
-    (records, reason, decode_truncated)
+    // 予算棄却で途中終了した場合は残り枠を使い切っていないため、走査全体を
+    // 打ち切らない（後続フレームの構造検証と安いレコードを継続する）。
+    let count_truncated = decode_truncated && !budget_truncated;
+    (records, reason, count_truncated)
 }
 
 /// 復号した1フレーム分。
@@ -1939,6 +1942,34 @@ mod tests {
     }
 
     #[test]
+    fn budget_rejection_does_not_stop_the_tag_walk() {
+        let description = "d".repeat(2 * 1024 * 1024);
+        let build = |values: usize| {
+            let mut payload = vec![0x00u8];
+            payload.extend_from_slice(description.as_bytes());
+            payload.push(0x00);
+            for index in 0..values {
+                if index > 0 {
+                    payload.push(0x00);
+                }
+                payload.push(b'v');
+            }
+            frame_v23(b"TXXX", 0, &payload)
+        };
+        let mut frames = build(15);
+        for _ in 0..4080 {
+            frames.extend_from_slice(&frame_v23(b"TIT2", 0, &text(3, b"a")));
+        }
+        frames.extend_from_slice(&build(2));
+        frames.extend_from_slice(&frame_v23(b"TIT2", 0, &text(3, b"after")));
+        let scan = scan(&tag(3, 0, &frames));
+        // 4095 件保持後の 2 値フレームは予算棄却され、残り枠 1 は後続の安い TIT2 が使う。
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.records.last().unwrap().body, "after");
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
     fn overflow_frame_does_not_charge_budget_for_discarded_records() {
         let description = "d".repeat(2 * 1024 * 1024);
         let build = |values: usize| {
@@ -2448,6 +2479,38 @@ mod tests {
             scan.incomplete,
             Some(ScanIncompleteReason::StructureUnresolved)
         );
+    }
+
+    #[test]
+    fn presence_frame_at_full_block_is_not_charged() {
+        let mut frames = Vec::new();
+        for _ in 0..4096 {
+            frames.extend_from_slice(&frame_v23(b"TXXX", 0, &[0x00, 0x00, b'v']));
+        }
+        // 残り枠 0 の位置に暗号化フレーム（存在レコード経路）。
+        frames.extend_from_slice(&frame_v23(b"TIT2", 0x40, b"cipher"));
+        let first = tag(3, 0, &frames);
+        let description = "d".repeat(2 * 1024 * 1024);
+        let mut payload = vec![0x00u8];
+        payload.extend_from_slice(description.as_bytes());
+        payload.push(0x00);
+        for index in 0..16 {
+            if index > 0 {
+                payload.push(0x00);
+            }
+            payload.push(b'v');
+        }
+        let second = tag(3, 0, &frame_v23(b"TXXX", 0, &payload));
+        let mut budget = CloneBudget::new();
+        let first_scan = scan_with_budget(&first, &mut budget);
+        assert_eq!(first_scan.records.len(), 4096);
+        assert_eq!(
+            first_scan.incomplete,
+            Some(ScanIncompleteReason::LimitReached)
+        );
+        let second_scan = scan_with_budget(&second, &mut budget);
+        assert_eq!(second_scan.records.len(), 16);
+        assert_eq!(second_scan.incomplete, None);
     }
 
     #[test]

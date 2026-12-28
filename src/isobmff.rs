@@ -208,22 +208,40 @@ fn read_atom(bytes: &[u8], offset: usize, parent_end: usize, top_level: bool) ->
     })
 }
 
+/// freeform の `mean` と、そのサニタイズ後長（項ごとに 1 回だけ計算する）。
+#[derive(Clone, Copy)]
+struct MeanInfo {
+    sanitized_len: usize,
+    changed: bool,
+    present: bool,
+}
+
+impl MeanInfo {
+    fn new(value: &str) -> Self {
+        let (sanitized_len, changed) = sanitized_len_and_changed(value);
+        Self {
+            sanitized_len,
+            changed,
+            present: !value.is_empty(),
+        }
+    }
+}
+
 /// `push_decoded_value` がレコードごとに複製する detail トークンの総バイト数
-/// （区切りの `;` と `sanitized` トークンを含む）。値の復号は行わず型だけで判定する。
-fn detail_token_cost(data: &DataValue, freetext_mean: Option<&str>) -> usize {
+/// （区切りの `;` と `sanitized` トークンを含む）。値の復号と mean の再走査は行わない。
+fn detail_token_cost(data: &DataValue, mean: Option<MeanInfo>) -> usize {
     let mut token_count = 0usize;
     let mut sum = 0usize;
     let mut sanitized = false;
-    if freetext_mean.is_some() {
+    if mean.is_some() {
         token_count += 1;
         sum += "origin=freeform".len();
     }
-    if let Some(mean) = freetext_mean {
-        if !mean.is_empty() {
-            let (len, changed) = sanitized_len_and_changed(mean);
+    if let Some(mean) = mean {
+        if mean.present {
             token_count += 1;
-            sum += "namespace=".len() + len;
-            sanitized |= changed;
+            sum += "namespace=".len() + mean.sanitized_len;
+            sanitized |= mean.changed;
         }
     }
     if data.country != 0 || data.language != 0 {
@@ -619,7 +637,7 @@ impl<'a> Walker<'a> {
             return;
         };
         for data in &datas {
-            self.emit_value(item_key, data, None);
+            self.emit_value(item_key, data);
         }
     }
 
@@ -656,30 +674,29 @@ impl<'a> Walker<'a> {
             (_, Some(mean)) if !mean.is_empty() => mean,
             _ => return false,
         };
+        let mean_info = mean.map(MeanInfo::new);
         for data in datas {
-            self.emit_value_named(key_name, data, mean);
+            self.emit_value_named(key_name, data, mean, mean_info);
         }
         true
     }
 
     /// 1つの `data` atom を1レコードにする。同じ項に複数の `data` があれば
     /// 呼び出し側が項ごとに複数レコードを作る（§6.4.1）。
-    fn emit_value(&mut self, key: ItemKey, data: &DataValue, ffreetext_mean: Option<&str>) {
+    fn emit_value(&mut self, key: ItemKey, data: &DataValue) {
         if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
+        let detail_cost = detail_token_cost(data, None);
         let cost = {
             let key_name = self.item_key_string(key);
             let normalized = av_keys::normalize_mdta_name(&key_name);
             let (label, keyword) = av_keys::label_and_keyword(normalized);
-            label
-                .len()
-                .saturating_add(keyword.len())
-                .saturating_add(detail_token_cost(data, ffreetext_mean))
+            label.len().saturating_add(keyword.len()).saturating_add(detail_cost)
         };
         let cost = if self.unproven {
-            cost.saturating_add(if cost > 0 {
+            cost.saturating_add(if detail_cost > 0 {
                 record::AV_FALLBACK_UNPROVEN.len() + 1
             } else {
                 record::AV_FALLBACK_UNPROVEN.len()
@@ -697,24 +714,28 @@ impl<'a> Walker<'a> {
             let (label, keyword) = av_keys::label_and_keyword(normalized);
             (label.to_owned(), keyword.to_owned())
         };
-        self.push_decoded_value(label, keyword, data, ffreetext_mean);
+        self.push_decoded_value(label, keyword, data, None);
     }
 
-    fn emit_value_named(&mut self, key_name: &str, data: &DataValue, ffreetext_mean: Option<&str>) {
+    fn emit_value_named(
+        &mut self,
+        key_name: &str,
+        data: &DataValue,
+        freetext_mean: Option<&str>,
+        mean_info: Option<MeanInfo>,
+    ) {
         if self.block_active && self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
+        let detail_cost = detail_token_cost(data, mean_info);
         let cost = {
             let normalized = av_keys::normalize_mdta_name(key_name);
             let (label, keyword) = av_keys::label_and_keyword(normalized);
-            label
-                .len()
-                .saturating_add(keyword.len())
-                .saturating_add(detail_token_cost(data, ffreetext_mean))
+            label.len().saturating_add(keyword.len()).saturating_add(detail_cost)
         };
         let cost = if self.unproven {
-            cost.saturating_add(if cost > 0 {
+            cost.saturating_add(if detail_cost > 0 {
                 record::AV_FALLBACK_UNPROVEN.len() + 1
             } else {
                 record::AV_FALLBACK_UNPROVEN.len()
@@ -731,7 +752,7 @@ impl<'a> Walker<'a> {
             let (label, keyword) = av_keys::label_and_keyword(normalized);
             (label.to_owned(), keyword.to_owned())
         };
-        self.push_decoded_value(label, keyword, data, ffreetext_mean);
+        self.push_decoded_value(label, keyword, data, freetext_mean);
     }
 
     fn push_decoded_value(
@@ -739,13 +760,13 @@ impl<'a> Walker<'a> {
         label: String,
         keyword: String,
         data: &DataValue,
-        ffreetext_mean: Option<&str>,
+        freetext_mean: Option<&str>,
     ) {
         let mut tokens = DetailTokens::new();
-        if ffreetext_mean.is_some() {
+        if freetext_mean.is_some() {
             tokens.push_token("origin=freeform");
         }
-        if let Some(mean) = ffreetext_mean {
+        if let Some(mean) = freetext_mean {
             if !mean.is_empty() {
                 tokens.push_value("namespace", mean);
             }
@@ -2110,6 +2131,70 @@ mod tests {
     }
 
     #[test]
+    fn ilst_first_record_exception_is_shared_across_blocks_in_meta() {
+        let huge_key = "k".repeat(33 * 1024 * 1024);
+        let item = mdta_item(1, vec![data_atom(1, b"v")]);
+        let file = mp4(
+            b"isom",
+            vec![atom(
+                b"moov",
+                &atom(
+                    b"udta",
+                    &iso_meta(vec![
+                        keys_atom(&[huge_key.as_str()]),
+                        ilst(vec![item.clone()]),
+                        ilst(vec![item]),
+                    ]),
+                ),
+            )],
+        );
+        let scan = scan(&file).expect("isobmff");
+        // 1 つ目の ilst の 1 レコードだけが例外で保持され、2 つ目の ilst は例外を共有しない。
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn legacy_udta_both_forms_empty_payload_prefers_spec_form() {
+        let payload = [0u8, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0];
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["\0\0\0\0"]);
+    }
+
+    #[test]
+    fn legacy_udta_both_forms_truncated_payload_completes_capped() {
+        let unit = [0u8, 6, 0, 0, 0, 0, 0, 4, 0, 0];
+        let mut payload = Vec::with_capacity(unit.len() * 4098);
+        for _ in 0..4098 {
+            payload.extend_from_slice(&unit);
+        }
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn legacy_udta_one_form_none_uses_the_valid_form() {
+        // 全 0 の payload は仕様形では None（サイズ 0 が 4 未満）、長さ形では空エントリ列。
+        let payload = [0u8; 16];
+        let file = mp4(
+            b"qt  ",
+            vec![atom(b"moov", &atom(b"udta", &atom(b"\xA9cmt", &payload)))],
+        );
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
     fn ilst_clone_budget_is_shared_across_blocks_in_meta() {
         let key = "k".repeat(4 * 1024 * 1024);
         let datas: Vec<Vec<u8>> = (0..8).map(|_| data_atom(1, b"v")).collect();
@@ -2378,8 +2463,10 @@ mod tests {
 
     #[test]
     fn freeform_mean_tokens_count_toward_the_clone_budget() {
+        // mean 8 MiB＋data 4097 件（候補上限）。mean のサニタイズ後長を項ごとに
+        // 1 回だけ計算していない場合、8 MiB×4097 の走査で極端に遅くなる規模。
         let mean = "m".repeat(8 * 1024 * 1024);
-        let datas: Vec<Vec<u8>> = (0..10).map(|_| data_atom(1, b"v")).collect();
+        let datas: Vec<Vec<u8>> = (0..4097).map(|_| data_atom(1, b"v")).collect();
         let file = mdta_file(&["prompt"], vec![freeform_item(&mean, "n", datas)]);
         let scan = scan(&file).expect("isobmff");
         // 1 レコードの複製コストは mean 8 MiB＋"namespace=" と label/keyword 2 バイト分。
