@@ -183,7 +183,7 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
     // 2.4 のフレーム単位非同期化は各フレームのデータで戻す。
     let per_frame_unsync = major == 4 && tag_unsynchronised;
     let mut records = Vec::new();
-    let first = walk_frames(
+    let (decoded_frames, first) = walk_frames(
         payload,
         cursor,
         major,
@@ -196,7 +196,7 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
     // 採用する。
     if major == 4 && first == Err(ScanIncompleteReason::StructureUnresolved) {
         let mut retry = Vec::new();
-        let retried = walk_frames(
+        let (retried_frames, retried) = walk_frames(
             payload,
             cursor,
             major,
@@ -204,7 +204,7 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
             true,
             &mut retry,
         );
-        if retried.is_ok() && retry.len() > records.len() {
+        if retried.is_ok() && retried_frames > decoded_frames {
             // 復旧経路（読み直し）で回収したため、未完として返す（§6.4.6）。
             out.records.extend(retry);
             out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
@@ -213,14 +213,19 @@ fn scan_tag(raw: &[u8], major: u8, flags: u8, out: &mut Id3Scan) {
     }
     // 2.2 / 2.3 のタグ全体非同期化で、フレームサイズが格納長（非同期化後）で
     // 書かれたタグを再同期する（1回だけ）。タグ全体を戻した列では宣言サイズが
-    // 実際のフレーム長より長くなり、フレームの切れ目がずれる。格納バイト列のまま
-    // 宣言サイズで切り出し、フレームごとに非同期化を戻すと揃う。より多くのフレームが
-    // 取れたときだけ採用する。
-    if whole && first == Err(ScanIncompleteReason::StructureUnresolved) {
+    // 実際のフレーム長より長くなり、フレームの切れ目がずれる。ずれた cursor が
+    // 次のフレームヘッダの 0 バイト（サイズ欄の上位バイトなど）に着地すると第一歩行は
+    // パディング終端と誤認して Ok になり、後続フレームが無言で欠落する。そのため
+    // 第一歩行の結果にかかわらず、格納バイト列のまま宣言サイズで切り出し、フレーム
+    // ごとに非同期化を戻す再同期を試す。フレーム数が第一歩行より多いときだけ採用する
+    // （比較はレコード数ではなくフレーム数。TXXX の複数値などでレコード数が膨らんでも
+    // 比較が壊れない）。
+    if whole {
         if let Some(stored_cursor) = frames_start(raw, major, flags) {
             let mut retry = Vec::new();
-            let retried = walk_frames(raw, stored_cursor, major, true, false, &mut retry);
-            if retried.is_ok() && retry.len() > records.len() {
+            let (stored_frames, retried) =
+                walk_frames(raw, stored_cursor, major, true, false, &mut retry);
+            if retried.is_ok() && stored_frames > decoded_frames {
                 // 復旧経路（格納長での読み直し）で回収したため、未完として返す。
                 out.records.extend(retry);
                 out.incomplete = Some(ScanIncompleteReason::StructureUnresolved);
@@ -265,6 +270,9 @@ fn frames_start(buf: &[u8], major: u8, flags: u8) -> Option<usize> {
 /// `unsync_frame` は各フレームのデータで非同期化を戻すか（2.4 のフレーム単位、
 /// および 2.2 / 2.3 の格納長再同期）。`plain_sizes` は 2.4 でフレームサイズを
 /// 通常バイナリとして読む。
+///
+/// 戻り値は歩けたフレーム数と結果。再同期の採用判定はレコード数ではなくフレーム数で
+/// 比べる（1 フレームが複数レコードを持つタグでも比較が壊れない）。
 fn walk_frames(
     payload: &[u8],
     mut cursor: usize,
@@ -272,24 +280,26 @@ fn walk_frames(
     unsync_frame: bool,
     plain_sizes: bool,
     records: &mut Vec<RecordView<'static>>,
-) -> Result<(), ScanIncompleteReason> {
+) -> (usize, Result<(), ScanIncompleteReason>) {
+    let mut frames = 0usize;
     while cursor < payload.len() {
         if records.len() >= MAX_FRAMES {
-            return Err(ScanIncompleteReason::LimitReached);
+            return (frames, Err(ScanIncompleteReason::LimitReached));
         }
         // パディング（全 0）はタグの終端。
         if payload[cursor] == 0 {
-            return Ok(());
+            return (frames, Ok(()));
         }
         let Some(frame) = read_frame(payload, cursor, major, plain_sizes) else {
-            return Err(ScanIncompleteReason::StructureUnresolved);
+            return (frames, Err(ScanIncompleteReason::StructureUnresolved));
         };
         cursor = frame.end;
+        frames += 1;
         for record in frame_records(&frame, major, unsync_frame) {
             records.push(record);
         }
     }
-    Ok(())
+    (frames, Ok(()))
 }
 
 /// 0xFF 0x00 の詰め込みを 0xFF へ戻す。
@@ -1136,6 +1146,65 @@ mod tests {
         raw.extend_from_slice(&[0u8; 8]);
         let scan = scan(&tag(3, 0x80, &raw));
         assert_eq!(bodies(&scan), ["\u{00FF}", "ok"]);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v23_stored_length_frame_landing_on_the_next_header_is_not_dropped() {
+        // 格納長タグで 1 フレーム目の挿入数 k=4。タグ全体を戻した列では宣言サイズが
+        // 実際の長さより 4 バイト長く、cursor が 2 フレーム目のヘッダのサイズ欄（0 バイト）
+        // に着地する。第一歩行はパディング終端と誤認して Ok になるが、格納バイト列での
+        // 読み直しは 2 フレーム取れるので採用し、未完を立てる。
+        let mut decoded = vec![0x00u8];
+        for _ in 0..4 {
+            decoded.extend_from_slice(&[0xFF, 0x00]);
+        }
+        let stored = encode_unsync(&decoded);
+        assert_eq!(stored.len(), decoded.len() + 4);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"TIT2");
+        raw.extend_from_slice(&(stored.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&stored);
+        raw.extend_from_slice(&frame_v23(b"TPE1", 0, &[0x00, b'a']));
+        let scan = scan(&tag(3, 0x80, &raw));
+        assert_eq!(keywords(&scan), [Some("TIT2"), Some("TPE1")]);
+        assert_eq!(scan.records[1].body, "a");
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn v23_stored_length_frame_swallowing_the_next_frame_is_not_dropped() {
+        // 格納長タグで 1 フレーム目の挿入数 k=12（2 フレーム目のヘッダ 10 バイト＋
+        // データ 2 バイト）。タグ全体を戻した列では cursor が 3 フレーム目のヘッダへ
+        // 着地し、第一歩行は 2 フレーム目を飲み込んで Ok になる。格納バイト列での
+        // 読み直しは 3 フレーム取れるので採用し、未完を立てる。
+        let mut decoded = vec![0x00u8];
+        for _ in 0..12 {
+            decoded.extend_from_slice(&[0xFF, 0x00]);
+        }
+        let stored = encode_unsync(&decoded);
+        assert_eq!(stored.len(), decoded.len() + 12);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"TIT2");
+        raw.extend_from_slice(&(stored.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&stored);
+        raw.extend_from_slice(&frame_v23(b"TPE1", 0, &[0x00, b'b']));
+        raw.extend_from_slice(&frame_v23(b"TALB", 0, &[0x00, b'c']));
+        let scan = scan(&tag(3, 0x80, &raw));
+        assert_eq!(
+            keywords(&scan),
+            [Some("TIT2"), Some("TPE1"), Some("TALB")]
+        );
+        assert_eq!(scan.records[1].body, "b");
+        assert_eq!(scan.records[2].body, "c");
         assert_eq!(
             scan.incomplete,
             Some(ScanIncompleteReason::StructureUnresolved)
