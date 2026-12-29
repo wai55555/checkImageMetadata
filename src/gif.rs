@@ -105,9 +105,7 @@ impl Walker {
     }
 
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
     fn tick(&mut self) -> bool {
@@ -145,8 +143,10 @@ impl Walker {
         let mut cursor = start;
         let mut comments = 0usize;
         let mut saw_trailer = false;
+        let mut stopped_by_limit = false;
         while cursor < bytes.len() {
             if !self.tick() {
+                stopped_by_limit = true;
                 break;
             }
             match bytes[cursor] {
@@ -189,9 +189,9 @@ impl Walker {
                 }
             }
         }
-        if !saw_trailer {
+        if !saw_trailer && !stopped_by_limit {
             // 終端子（0x3B）に到達せずに末尾へ達した。後ろにブロックが続いていた
-            // 可能性を排除できない。
+            // 可能性を排除できない。歩数上限で止まった場合は LimitReached のまま。
             self.mark(ScanIncompleteReason::StructureUnresolved);
         }
     }

@@ -75,16 +75,17 @@ pub(crate) fn parse(
 
     let mut emitted = 0usize;
     for _ in 0..count {
-        if emitted >= MAX_TAGS_PER_BLOCK {
-            // 件数上限。このブロックの残りを打ち切る。
-            scan.mark(ScanIncompleteReason::LimitReached);
-            return scan;
-        }
+        // 件数上限の判定より先にエントリの長さ前置と境界を検証する。
         let Some((entry, next)) = read_string(payload, cursor) else {
             scan.mark(ScanIncompleteReason::StructureUnresolved);
             return scan;
         };
         cursor = next;
+        if emitted >= MAX_TAGS_PER_BLOCK {
+            // 件数上限。このブロックの残りを打ち切る。
+            scan.mark(ScanIncompleteReason::LimitReached);
+            return scan;
+        }
         if entry.len() > MAX_VALUE_BYTES {
             // 単一タグ値の上限。そのタグだけをスキップする。
             scan.mark(ScanIncompleteReason::LimitReached);
@@ -107,9 +108,7 @@ fn read_string(payload: &[u8], offset: usize) -> Option<(&[u8], usize)> {
 
 impl CommentScan {
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 }
 
@@ -255,6 +254,26 @@ mod tests {
         let scan = parse(&payload, Source::FlacComment, &[], false);
         assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn malformed_entry_at_the_count_limit_is_structure_unresolved() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes()); // vendor empty
+        payload.extend_from_slice(&((MAX_TAGS_PER_BLOCK + 1) as u32).to_le_bytes());
+        for _ in 0..MAX_TAGS_PER_BLOCK {
+            payload.extend_from_slice(&2u32.to_le_bytes());
+            payload.extend_from_slice(b"K=");
+        }
+        // 4097 件目は長さ前置が途中で切れている。
+        payload.extend_from_slice(&[0xFF, 0xFF]);
+        let scan = parse(&payload, Source::FlacComment, &[], false);
+        assert_eq!(scan.records.len(), MAX_TAGS_PER_BLOCK + 1);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+        assert_ne!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
     #[test]

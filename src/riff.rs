@@ -78,6 +78,8 @@ struct Walker {
     records: Vec<RecordView<'static>>,
     incomplete: Option<ScanIncompleteReason>,
     steps: usize,
+    /// 同一ファイル内の ID3 タグ（複数 `id3 ` チャンク等）で共有するレコード複製予算。
+    id3_budget: crate::record::CloneBudget,
 }
 
 impl Walker {
@@ -86,13 +88,12 @@ impl Walker {
             records: Vec::new(),
             incomplete: None,
             steps: 0,
+            id3_budget: crate::record::CloneBudget::new(),
         }
     }
 
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
-        }
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
     }
 
     /// 1歩進める。歩数上限に達したら false。
@@ -336,14 +337,16 @@ impl Walker {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
         }
+        // 末尾の全 0 パディングはタグではない。最終非 0 位置を 1 回だけ求めて
+        // 走査範囲を線形に保つ（ループ毎の残り全体走査を避ける）。
+        let content_end = payload
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(4, |index| (index + 1).max(4));
         let mut cursor = 4usize;
         let mut emitted = 0usize;
-        while cursor < payload.len() {
+        while cursor < content_end {
             if !self.tick() {
-                return;
-            }
-            if emitted >= MAX_TAGS_PER_BLOCK {
-                self.mark(ScanIncompleteReason::LimitReached);
                 return;
             }
             let Some(id) = read_chunk_id(payload, cursor) else {
@@ -360,6 +363,11 @@ impl Walker {
                 self.mark(ScanIncompleteReason::StructureUnresolved);
                 return;
             };
+            // 追加が上限を超える時点で打ち切る（ちょうど 4096 件で追加が無ければ完了）。
+            if emitted >= MAX_TAGS_PER_BLOCK {
+                self.mark(ScanIncompleteReason::LimitReached);
+                return;
+            }
             emitted += 1;
             self.push_info_record(&id, value);
             // サブチャンクもワードアライメントされる。
@@ -423,7 +431,7 @@ impl Walker {
 
     /// `id3 `/`ID3 ` チャンク。中身は ID3v2 パーサへ渡す。
     fn handle_id3(&mut self, payload: &[u8]) {
-        let parsed = id3::scan(payload);
+        let parsed = id3::scan_with_budget(payload, &mut self.id3_budget);
         for record in parsed.records {
             self.push(record);
         }
@@ -934,6 +942,105 @@ mod tests {
     }
 
     #[test]
+    fn id3_chunks_share_the_clone_budget_across_chunks() {
+        let description = "d".repeat(4 * 1024 * 1024);
+        let mut payload = vec![0x00u8];
+        payload.extend_from_slice(description.as_bytes());
+        payload.push(0x00);
+        for index in 0..3 {
+            if index > 0 {
+                payload.push(0x00);
+            }
+            payload.extend_from_slice(format!("v{index}").as_bytes());
+        }
+        let mut frame = b"TXXX".to_vec();
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&payload);
+        let tag = id3_tag(&frame);
+        let chunks: Vec<Vec<u8>> = (0..3).map(|_| chunk(b"id3 ", &tag)).collect();
+        let scan = scan(&wav(&chunks)).expect("riff");
+        // 1 レコード 8 MiB、合計 64 MiB の予算を 3 チャンクで共有するため 8 件で打ち切り。
+        assert_eq!(scan.records.len(), 8);
+        assert_eq!(
+            bodies(&scan),
+            ["v0", "v1", "v2", "v0", "v1", "v2", "v0", "v1"]
+        );
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn mark_priority_prefers_structure_then_limit() {
+        let mut walker = super::Walker::new();
+        walker.mark(ScanIncompleteReason::LimitReached);
+        walker.mark(ScanIncompleteReason::StructureUnresolved);
+        assert_eq!(
+            walker.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+
+        let mut walker = super::Walker::new();
+        walker.mark(ScanIncompleteReason::FallbackNotFound);
+        walker.mark(ScanIncompleteReason::LimitReached);
+        assert_eq!(walker.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn huge_zero_region_with_trailing_nonzero_is_linear_and_capped() {
+        // 64 MiB の全ゼロ列＋末尾に非 0 バイト。末尾ゼロ判定が線形であることと、
+        // ゼロ chunk がレコード上限 4096 件で打ち切られることを固定する。
+        let mut payload = b"INFO".to_vec();
+        payload.resize(MAX_BLOCK_BYTES, 0);
+        payload[MAX_BLOCK_BYTES - 1] = 1;
+        let file = wav(&[chunk(b"LIST", &payload)]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn info_tag_count_exactly_with_trailing_padding_completes() {
+        let mut payload = b"INFO".to_vec();
+        for _ in 0..4096 {
+            payload.extend_from_slice(&chunk(b"I000", b"v"));
+        }
+        payload.extend_from_slice(&[0u8; 2]);
+        let file = wav(&[chunk(b"LIST", &payload)]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn total_record_limit_exactly_completes() {
+        let mut chunks = Vec::new();
+        for block in 0..4 {
+            let mut payload = b"INFO".to_vec();
+            for index in 0..4096 {
+                let value = format!("v{}", block * 4096 + index);
+                payload.extend_from_slice(&chunk(b"I000", value.as_bytes()));
+            }
+            chunks.push(chunk(b"LIST", &payload));
+        }
+        let scan = scan(&wav(&chunks)).expect("riff");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
+        let values = bodies(&scan);
+        for (index, expected) in [
+            (0, "v0"),
+            (4095, "v4095"),
+            (4096, "v4096"),
+            (8191, "v8191"),
+            (8192, "v8192"),
+            (12287, "v12287"),
+            (12288, "v12288"),
+            (16383, "v16383"),
+        ] {
+            assert_eq!(values[index], expected, "value at {index}");
+        }
+    }
+
+    #[test]
     fn info_block_larger_than_the_limit_is_skipped_as_incomplete() {
         let mut payload = b"INFO".to_vec();
         payload.resize(MAX_BLOCK_BYTES + 1, 0);
@@ -1025,6 +1132,75 @@ mod tests {
         let scan = scan(&file).expect("riff");
         assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn bext_chunk_at_the_block_limit_is_read() {
+        // bext ペイロードがブロック上限ちょうどでも読める（判定は「超えたら」）。
+        let mut payload = vec![0u8; MAX_BLOCK_BYTES];
+        payload[..5].copy_from_slice(b"hello");
+        let file = wav(&[chunk(b"bext", &payload)]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(bodies(&scan), ["hello"]);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn bext_chunk_over_the_block_limit_is_skipped_as_incomplete() {
+        let oversized = vec![0u8; MAX_BLOCK_BYTES + 1];
+        let file = wav(&[
+            chunk(b"bext", &oversized),
+            chunk(b"LIST", &info_payload(&[(b"INAM", "kept")])),
+        ]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(bodies(&scan), ["kept"]);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn record_total_limit_is_reported_incomplete() {
+        // 1 リスト 4096 件の LIST INFO を 5 つ並べ、ファイル全体の上限 16384 件で打ち切る。
+        let mut chunks = Vec::new();
+        for block in 0..5 {
+            let mut payload = b"INFO".to_vec();
+            for index in 0..4096 {
+                let value = format!("v{}", block * 4096 + index);
+                payload.extend_from_slice(&chunk(b"I000", value.as_bytes()));
+            }
+            chunks.push(chunk(b"LIST", &payload));
+        }
+        let scan = scan(&wav(&chunks)).expect("riff");
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+        let values = bodies(&scan);
+        for (index, expected) in [
+            (0, "v0"),
+            (4095, "v4095"),
+            (4096, "v4096"),
+            (8191, "v8191"),
+            (8192, "v8192"),
+            (12287, "v12287"),
+            (12288, "v12288"),
+            (16383, "v16383"),
+        ] {
+            assert_eq!(values[index], expected, "value at {index}");
+        }
+    }
+
+    #[test]
+    fn info_exact_with_trailing_nonzero_fragment_is_structure_unresolved() {
+        let mut payload = b"INFO".to_vec();
+        for _ in 0..4096 {
+            payload.extend_from_slice(&chunk(b"I000", b"v"));
+        }
+        payload.extend_from_slice(&[1, 2, 3]);
+        let file = wav(&[chunk(b"LIST", &payload)]);
+        let scan = scan(&file).expect("riff");
+        assert_eq!(scan.records.len(), 4096);
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
     }
 
     #[test]

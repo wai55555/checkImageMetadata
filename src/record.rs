@@ -69,9 +69,52 @@ pub(crate) struct DetailTokens {
     sanitized: bool,
 }
 
+/// 1 スキャン内でレコードごとに複製するキー・detail トークンの総バイト上限。
+pub(crate) const MAX_KEY_CLONE_BYTES: usize = 64 * 1024 * 1024;
+
+/// レコード複製予算。呼び出し側が決める範囲（ID3 は同一ファイル内の全タグ・チャンク、
+/// ISOBMFF は meta 全体、Matroska はファイル全体）で共有し、最初の 1 レコードだけは
+/// 上限超過でも保持する例外（コスト 0 のレコードも 1 件として例外を消費する）。
+#[derive(Clone, Copy)]
+pub(crate) struct CloneBudget {
+    remaining: usize,
+    any: bool,
+}
+
+impl CloneBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: MAX_KEY_CLONE_BYTES,
+            any: false,
+        }
+    }
+
+    /// コストを課せるか判定し、課せたら予算を消費して true を返す。
+    pub(crate) fn try_charge(&mut self, cost: usize) -> bool {
+        let allowed = cost <= self.remaining || !self.any;
+        if allowed {
+            self.any = true;
+            self.remaining = self.remaining.saturating_sub(cost);
+        }
+        allowed
+    }
+}
+
 impl DetailTokens {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// 複製時に保持される detail 文字列の総バイト数（区切りの `;` と `sanitized`
+    /// トークンを含む。`finish()` の結果と同じ長さ）。
+    pub(crate) fn byte_len(&self) -> usize {
+        let mut count = self.tokens.len();
+        let mut sum: usize = self.tokens.iter().map(String::len).sum();
+        if self.sanitized {
+            count += 1;
+            sum += "sanitized".len();
+        }
+        sum.saturating_add(count.saturating_sub(1))
     }
 
     /// 既に組み立て済みのトークン（`origin=...` 等）をそのまま足す。
@@ -109,6 +152,38 @@ impl DetailTokens {
             Some(Cow::Owned(self.tokens.join(";")))
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SANITIZED_LEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_sanitized_len_calls() {
+    SANITIZED_LEN_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn sanitized_len_call_count() -> usize {
+    SANITIZED_LEN_CALLS.with(|calls| calls.get())
+}
+
+/// サニタイズ後の文字列長と、置換が起きたかを確保せずに返す。
+pub(crate) fn sanitized_len_and_changed(value: &str) -> (usize, bool) {
+    #[cfg(test)]
+    SANITIZED_LEN_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let mut len = 0usize;
+    let mut changed = false;
+    for character in value.chars() {
+        if character == ';' || character.is_control() {
+            len += 1;
+            changed = true;
+        } else {
+            len += character.len_utf8();
+        }
+    }
+    (len, changed)
 }
 
 /// 付帯値から `;` と制御文字を取り除く。置換が起きたかを併せて返す。

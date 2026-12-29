@@ -99,12 +99,15 @@ pub fn scan(bytes: &[u8]) -> Option<FlacScan> {
     };
 
     // 前置された ID3v2 タグは中身を落とさず別レコードとして残す。
+    let mut record_limit_hit = false;
     if cursor != 4 {
         let tag_end = cursor - 4;
         let tag = id3::scan(&bytes[..tag_end]);
-        walker.records.extend(tag.records);
-        if tag.incomplete.is_some() {
-            walker.mark(ScanIncompleteReason::StructureUnresolved);
+        if !walker.extend_records(tag.records) {
+            record_limit_hit = true;
+        }
+        if let Some(reason) = tag.incomplete {
+            walker.mark(reason);
         }
     }
     if recovered {
@@ -112,7 +115,7 @@ pub fn scan(bytes: &[u8]) -> Option<FlacScan> {
     }
 
     let mut steps = 0usize;
-    loop {
+    while !record_limit_hit {
         if steps >= MAX_BLOCK_STEPS {
             walker.mark(ScanIncompleteReason::LimitReached);
             break;
@@ -146,18 +149,20 @@ pub fn scan(bytes: &[u8]) -> Option<FlacScan> {
                         &[],
                         walker.recovered,
                     );
-                    walker.records.extend(parsed.records);
+                    if !walker.extend_records(parsed.records) {
+                        record_limit_hit = true;
+                    }
                     if let Some(reason) = parsed.incomplete {
                         walker.mark(reason);
                     }
                 }
             }
-            BLOCK_PICTURE => walker.push_picture(payload),
+            BLOCK_PICTURE => record_limit_hit = !walker.push_picture(payload),
             // STREAMINFO 等の非メタデータブロックはサイズで読み飛ばす（未完にしない）。
             _ => {}
         }
-        if walker.records.len() >= MAX_TOTAL_RECORDS {
-            walker.mark(ScanIncompleteReason::LimitReached);
+        if record_limit_hit {
+            // ファイルあたりのレコード総数上限。以後のブロックを打ち切る。
             break;
         }
         cursor = payload_end;
@@ -187,32 +192,50 @@ struct Walker {
 
 impl Walker {
     fn mark(&mut self, reason: ScanIncompleteReason) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
+        self.incomplete = crate::extract::merge_incomplete(self.incomplete, Some(reason));
+    }
+
+    /// レコードを1件追加する。上限に達していたら未完（上限打ち切り）を立てて false。
+    fn push_record(&mut self, record: RecordView<'static>) -> bool {
+        if self.records.len() >= MAX_TOTAL_RECORDS {
+            self.mark(ScanIncompleteReason::LimitReached);
+            return false;
         }
+        self.records.push(record);
+        true
+    }
+
+    /// まとめて追加する。上限で打ち切った場合は false。
+    fn extend_records(&mut self, records: Vec<RecordView<'static>>) -> bool {
+        for record in records {
+            if !self.push_record(record) {
+                return false;
+            }
+        }
+        true
     }
 
     /// PICTURE ブロックの存在レコード。中身は読まず、存在とバイト長だけ残す。
-    fn push_picture(&mut self, payload: &[u8]) {
+    fn push_picture(&mut self, payload: &[u8]) -> bool {
         let mut tokens = DetailTokens::new();
         if self.recovered {
             tokens.push_token(record::AV_FALLBACK_UNPROVEN);
         }
         tokens.push_token("origin=picture");
         tokens.push_number("bytes", payload.len() as u64);
-        self.records.push(RecordView {
+        self.push_record(RecordView {
             source: Source::FlacComment,
             label: Cow::Borrowed("Picture"),
             body: Cow::Owned(String::new()),
             keyword: Some(Cow::Borrowed("picture")),
             detail: tokens.finish(),
-        });
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, scan, FlacScan};
+    use super::{detect, scan, FlacScan, MAX_BLOCK_STEPS};
     use crate::extract::{Format, ScanIncompleteReason};
     use crate::record::{Source, AV_FALLBACK_UNPROVEN};
 
@@ -559,6 +582,178 @@ mod tests {
     }
 
     // ---- malformed ----
+
+    #[test]
+    fn record_total_limit_is_reported_incomplete() {
+        // 1 ブロック 4096 エントリの Vorbis comment を 4 つ並べ、ファイル全体の
+        // 上限 16384 件に達したら打ち切る。5 ブロック目は読まない。
+        let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let payload = comment_payload("vendor", &refs);
+        let marker = comment_payload("vendor", &["MARKER=kept"]);
+        let mut blocks: Vec<Vec<u8>> = (0..4)
+            .map(|_| block(4, &payload, false))
+            .collect();
+        blocks.push(block(4, &marker, true));
+        let file = flac(&blocks);
+        let scan = scan(&file).expect("flac");
+        assert_eq!(scan.records.len(), 16384);
+        assert!(scan.records.iter().all(|record| record.keyword.as_deref() != Some("MARKER")));
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn record_total_limit_exactly_completes() {
+        // 3 ブロック（各 4097 件）＋4 ブロック目 4093 件でちょうど 16384 件。
+        let full_entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let full_refs: Vec<&str> = full_entries.iter().map(String::as_str).collect();
+        let full_payload = comment_payload("vendor", &full_refs);
+        let tail_entries: Vec<String> = (0..4092).map(|index| format!("T{index}=v")).collect();
+        let tail_refs: Vec<&str> = tail_entries.iter().map(String::as_str).collect();
+        let tail_payload = comment_payload("vendor", &tail_refs);
+        let mut blocks: Vec<Vec<u8>> = (0..3)
+            .map(|_| block(4, &full_payload, false))
+            .collect();
+        blocks.push(block(4, &tail_payload, true));
+        let file = flac(&blocks);
+        let scan = scan(&file).expect("flac");
+        assert_eq!(scan.records.len(), 3 * 4097 + 4093);
+        assert_eq!(scan.records.len(), 16384);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn block_tag_count_exactly_with_vendor_completes() {
+        // vendor 1 件＋エントリ 4096 件（合計 4097 レコード）ちょうどで完了。
+        let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let file = flac_with_comments("vendor", &refs);
+        let scan = scan(&file).expect("flac");
+        assert_eq!(scan.records.len(), 4097);
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn picture_record_counts_toward_the_total() {
+        let entries: Vec<String> = (0..4096).map(|index| format!("K{index}=v")).collect();
+        let full_refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let full_payload = comment_payload("vendor", &full_refs);
+        let tail_entries: Vec<String> = (0..4091).map(|index| format!("T{index}=v")).collect();
+        let tail_refs: Vec<&str> = tail_entries.iter().map(String::as_str).collect();
+        let tail_payload = comment_payload("vendor", &tail_refs);
+        let mut blocks: Vec<Vec<u8>> = (0..3).map(|_| block(4, &full_payload, false)).collect();
+        blocks.push(block(4, &tail_payload, false));
+        blocks.push(block(6, b"", true));
+        let file = flac(&blocks);
+        let exact = scan(&file).expect("flac");
+        assert_eq!(exact.records.len(), 3 * 4097 + 4092 + 1);
+        assert_eq!(exact.records.len(), 16384);
+        assert_eq!(exact.records.last().unwrap().keyword.as_deref(), Some("picture"));
+        assert_eq!(exact.incomplete, None);
+
+        // すでに 16384 件に達している場合は PICTURE も追加せず LimitReached。
+        let tail_entries: Vec<String> = (0..4092).map(|index| format!("T{index}=v")).collect();
+        let tail_refs: Vec<&str> = tail_entries.iter().map(String::as_str).collect();
+        let tail_payload = comment_payload("vendor", &tail_refs);
+        let mut blocks: Vec<Vec<u8>> = (0..3).map(|_| block(4, &full_payload, false)).collect();
+        blocks.push(block(4, &tail_payload, false));
+        blocks.push(block(6, b"", true));
+        let file = flac(&blocks);
+        let overflow = scan(&file).expect("flac");
+        assert_eq!(overflow.records.len(), 16384);
+        assert!(overflow
+            .records
+            .iter()
+            .all(|record| record.keyword.as_deref() != Some("picture")));
+        assert_eq!(overflow.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn prefixed_id3_limit_reason_is_kept() {
+        // 前置 ID3 タグの上限超過（LimitReached）を構造未解決へ変換しない。
+        let declared = 64 * 1024 * 1024 - 10 + 1;
+        let tag_len = 10 + declared;
+        let mut file = vec![0u8; tag_len];
+        file[..6].copy_from_slice(b"ID3\x03\x00\x00");
+        file[6..10].copy_from_slice(&[
+            ((declared >> 21) & 0x7F) as u8,
+            ((declared >> 14) & 0x7F) as u8,
+            ((declared >> 7) & 0x7F) as u8,
+            (declared & 0x7F) as u8,
+        ]);
+        file.extend_from_slice(b"fLaC");
+        file.extend_from_slice(&block(0, &[0u8; 34], true));
+        let scan = scan(&file).expect("flac");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn recovery_candidate_limit_is_respected() {
+        // 壊れた ID3 タグサイズからの fLaC 探索は候補 16 件まで。STREAMINFO が続かない
+        // 偽 fLaC が 16 件先にあると本物に届かず、FLAC と判定しない。
+        let broken_tag = b"ID3\x03\x00\x00\x80\x00\x00\x00";
+        let decoy = b"fLaC\x01\x02\x03\x04";
+        let real = flac_with_comments("vendor", &["prompt=recovered"]);
+        let build = |decoys: usize| {
+            let mut file = broken_tag.to_vec();
+            for _ in 0..decoys {
+                file.extend_from_slice(decoy);
+            }
+            file.extend_from_slice(&real);
+            file
+        };
+
+        let exhausted = build(16);
+        assert_eq!(detect(&exhausted), None);
+        assert!(scan(&exhausted).is_none());
+
+        let adopted = build(15);
+        assert_eq!(detect(&adopted), Some(Format::Flac));
+        let scan = scan(&adopted).expect("flac");
+        assert_eq!(bodies(&scan), ["vendor", "recovered"]);
+        for record in &scan.records {
+            assert!(
+                record.detail.as_deref().is_some_and(|detail| detail
+                    .split(';')
+                    .any(|token| token == AV_FALLBACK_UNPROVEN)),
+                "unmarked record: {record:?}"
+            );
+        }
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::StructureUnresolved)
+        );
+    }
+
+    #[test]
+    fn block_steps_at_the_limit_complete() {
+        // 歩数上限ちょうど（1,000,000 ブロック）で最終ブロックフラグが立っていれば完了。
+        let count = MAX_BLOCK_STEPS;
+        let mut file = b"fLaC".to_vec();
+        file.reserve(count * 4);
+        for index in 0..count {
+            let header = if index + 1 == count { 0x81 } else { 0x01 };
+            file.extend_from_slice(&[header, 0x00, 0x00, 0x00]);
+        }
+        let scan = scan(&file).expect("flac");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, None);
+    }
+
+    #[test]
+    fn block_step_limit_is_reported_incomplete() {
+        // 長さ 0 の PADDING ブロックを歩数上限より多く並べる。
+        let count = MAX_BLOCK_STEPS + 1;
+        let mut file = b"fLaC".to_vec();
+        file.reserve(count * 4);
+        for _ in 0..count {
+            file.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        }
+        let scan = scan(&file).expect("flac");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
 
     #[test]
     fn truncated_inputs_never_panic() {

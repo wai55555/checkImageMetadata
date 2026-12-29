@@ -126,9 +126,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 単一タグ値: 64 MB
 - ブロックあたりのタグ件数: 4096 件（超過分は打ち切り）
 - ファイルあたりのレコード総数: 16384 件
-- 入れ子の深さ: ISOBMFF 16、EBML 16、RIFF 8
+- 入れ子の深さ: ISOBMFF 16、EBML 16（RIFF は入れ子コンテナを読まないため該当なし）
 - ヘッダ辿りの歩数（atom / element / chunk）: 1,000,000 回
 - フォールバックの候補試行: 16 件
+- キー・detail 複製上限: ID3（同一ファイル内の複数タグ・チャンクで共有）、ISOBMFF `ilst`（同一 `meta` 内で共有）、Matroska `Tags`（同一ファイル内で共有）で label/keyword と detail トークンの複製総量を 64 MB（最初の 1 レコードは例外、複製コスト 0 は予算消費なし）
+- 未完理由の優先順位: `structure-unresolved` > `limit-reached` > `fallback-failed`
 - Ogg: 走査バイト数 64 MB、連結後のパケット 64 MB（ページ数の上限は設けない）
 - XMP パケットは上記のとおり 16 MB です
 
@@ -153,8 +155,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   （`trainedAlgorithmicMedia` 等）だけを持つ画像は、現行ではどのレコードも生成されません
   （分類は空振りする）。対応済みと誤認させる表示は行いません。
 - **PNG の 16 MB 超 XMP／EXIF**: 上記のとおり 0 件（仕様）。
-- **WAV の生成キー**: WAV は汎用タグ（`LIST INFO` / `bext` / `id3 ` チャンク）のみを対象にしています。`prompt` / `workflow` が WAV に格納されるかは実サンプルで未確認です。
-- **動画・音声・音楽・GIF の実サンプル検証**: 合成フィクスチャで確認しており、実ファイルでの検証は未完です（既知の制限の詳細は `doc/release-v3.0.0.md`）。
+- **WAV は汎用タグのみ（P1）**: WAV は汎用タグ（`LIST INFO` / `bext` / `id3 ` チャンク）を読みますが、生成キー（`prompt` / `workflow`）の格納は保証していません（2026-12-29 の仕様 Q5 裁定で「汎用タグのみ・P1」へ格下げ。生成キーの実在は未確認のままです。`id3 ` チャンク経路の実物が現れたら再判定します）。
+- **動画・音声・音楽・GIF の実サンプル検証**: ComfyUI core `SaveVideo`（MP4 / MOV / MKV / WebM）と `SaveAudioAdvanced`（MP3 / FLAC / Opus）は実サンプル由来のゴールデンフィクスチャ（`tests/fixtures/real_samples_20261229/`）で固定しています。VHS の MP4、WAV セーバー実物、MooshieUI 形式の GIF は実物未入手のため合成フィクスチャのみです（詳細は `doc/release-v3.0.0.md`）。
 
 ## ビルド
 
