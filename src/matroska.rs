@@ -954,13 +954,15 @@ impl<'a> Walker<'a> {
             if self.parsed_tags.contains(&found) {
                 continue;
             }
-            let Some(element) = read_element(self.bytes, found, self.bytes.len()) else {
+            // 候補要素も Segment の終端内に収まるものだけを対象にする
+            // （後続 Segment の共通末尾を越えて検証しない）。
+            let Some(element) = read_element(self.bytes, found, search_end) else {
                 continue;
             };
             if element.id != ID_TAGS {
                 continue;
             }
-            let Some(element_end) = payload_end(found + element.header_len, element.size, self.bytes.len()) else {
+            let Some(element_end) = payload_end(found + element.header_len, element.size, search_end) else {
                 continue;
             };
             if self.overlaps_covered(found, element_end) {
@@ -1126,7 +1128,15 @@ fn validate_simple_tag(
         let payload_start = cursor + element.header_len;
         match element.id {
             ID_TAG_NAME => {
-                // 存在する TagName は妥当な UTF-8 で印字可能であること。
+                // 存在する TagName は妥当な UTF-8 で印字可能であること。長さ比例の
+                // 走査コストも歩数予算へ換算して課金する（64 バイトあたり 1 歩）。
+                let name_len = element_end - payload_start;
+                let scan_steps = name_len.div_ceil(64);
+                *steps = steps.saturating_add(scan_steps);
+                if *steps > MAX_ELEMENT_STEPS {
+                    *steps = MAX_ELEMENT_STEPS;
+                    return false;
+                }
                 if !is_printable_name(&bytes[payload_start..element_end]) {
                     return false;
                 }
@@ -1965,15 +1975,15 @@ mod tests {
         let mut cluster_payload = ID_CLUSTER.to_vec();
         cluster_payload.extend_from_slice(&vint(usize::MAX / 2, None));
         cluster_payload.extend_from_slice(&tags(&tag(&tag_payload)));
-        let mut segment1 = element(
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&element(
             &ID_SEGMENT,
             &unknown_size_element(&ID_CLUSTER, &cluster_payload),
-        );
-        let segment2 = element(&ID_SEGMENT, &tags(&tag(&simple_tag("PROMPT", "later"))));
-        let mut file = ebml_header("webm");
-        file.extend_from_slice(&segment1);
-        file.extend_from_slice(&segment2);
-        segment1.clear();
+        ));
+        file.extend_from_slice(&element(
+            &ID_SEGMENT,
+            &tags(&tag(&simple_tag("PROMPT", "later"))),
+        ));
         let scan = scan(&file).expect("matroska");
         assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
@@ -1981,8 +1991,7 @@ mod tests {
 
     #[test]
     fn detect_stops_ebml_header_walk_at_the_step_limit() {
-        // EBML ヘッダ内に DocType webm → 歩数上限を超える Void → DocType matroska。
-        // 上限で走査を打ち切るため、先に見つけた webm を採用する。
+        // DocType webm → 上限を超える Void → DocType matroska は、上限で打ち切るため webm。
         let mut header_payload = element(&ID_DOCTYPE, b"webm");
         let void = [0xECu8, 0x80];
         header_payload.reserve((MAX_ELEMENT_STEPS + 2) * void.len());
@@ -1990,9 +1999,165 @@ mod tests {
             header_payload.extend_from_slice(&void);
         }
         header_payload.extend_from_slice(&element(&ID_DOCTYPE, b"matroska"));
-        let mut file = element(&ID_EBML, &header_payload);
-        file.extend_from_slice(&[]);
+        let file = element(&ID_EBML, &header_payload);
         assert_eq!(super::detect(&file), Some(Format::Webm));
+    }
+
+    #[test]
+    fn detect_reads_a_later_doctype_exactly_at_the_step_limit() {
+        // 総要素数がちょうど上限（webm + Void MAX-2 + matroska）なら後方の DocType を採用。
+        let mut header_payload = element(&ID_DOCTYPE, b"webm");
+        let void = [0xECu8, 0x80];
+        header_payload.reserve((MAX_ELEMENT_STEPS + 2) * void.len());
+        for _ in 0..MAX_ELEMENT_STEPS - 2 {
+            header_payload.extend_from_slice(&void);
+        }
+        header_payload.extend_from_slice(&element(&ID_DOCTYPE, b"matroska"));
+        let file = element(&ID_EBML, &header_payload);
+        assert_eq!(super::detect(&file), Some(Format::Mkv));
+    }
+
+    #[test]
+    fn validation_tick_is_required_at_each_hierarchy() {
+        // (1) Tags 直下の Void で validate_tags の tick が効くこと。
+        let mut doc = Vec::new();
+        for _ in 0..100 {
+            doc.extend_from_slice(&[0xEC, 0x80]);
+        }
+        doc.extend_from_slice(&tag(&simple_tag("PROMPT", "v")));
+        let mut steps = MAX_ELEMENT_STEPS - 100;
+        assert!(!super::validate_tags(&doc, 0, doc.len(), &mut steps));
+
+        // (2) SimpleTag 直下の Void で validate_simple_tag の tick が効くこと。
+        let mut simple_payload = element(&ID_TAG_NAME, b"PROMPT");
+        for _ in 0..100 {
+            simple_payload.extend_from_slice(&[0xEC, 0x80]);
+        }
+        let doc = tag(&element(&ID_SIMPLE_TAG, &simple_payload));
+        let mut steps = MAX_ELEMENT_STEPS - 100;
+        assert!(!super::validate_tags(&doc, 0, doc.len(), &mut steps));
+    }
+
+    #[test]
+    fn fallback_candidate_cannot_extend_beyond_segment_end() {
+        // 複数 Segment の各末尾に、宣言サイズで共通末尾（巨大 TagName）まで伸びる
+        // Tags 候補を置く。候補終端は Segment 終端に限るため検証されず、末尾は採用されない。
+        let mut cluster_payload = ID_CLUSTER.to_vec();
+        cluster_payload.extend_from_slice(&vint(usize::MAX / 2, None));
+        cluster_payload.extend_from_slice(&ID_TAGS);
+        cluster_payload.extend_from_slice(&[0u8; 8]); // 固定長 8 バイトサイズ欄（後で埋める）
+        let segment_payload = unknown_size_element(&ID_CLUSTER, &cluster_payload);
+        let segment = element(&ID_SEGMENT, &segment_payload);
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&segment);
+        file.extend_from_slice(&segment);
+        let tail = tag(&simple_tag(&"A".repeat(1024 * 1024), "v"));
+        file.extend_from_slice(&tail);
+
+        // 各 Tags ID の直後の 8 バイトサイズ欄を、ファイル末尾までの長さに埋める。
+        let mut search_from = 0usize;
+        loop {
+            let Some(relative) = file[search_from..]
+                .windows(ID_TAGS.len())
+                .position(|window| window == ID_TAGS)
+            else {
+                break;
+            };
+            let tag_pos = search_from + relative;
+            let size_pos = tag_pos + ID_TAGS.len();
+            let declared = file.len() - (size_pos + 8);
+            let mut encoded = vec![0u8; 8];
+            let mut rest = declared;
+            for index in (0..8).rev() {
+                encoded[index] = (rest & 0xFF) as u8;
+                rest >>= 8;
+            }
+            encoded[0] |= 0x01;
+            file[size_pos..size_pos + 8].copy_from_slice(&encoded);
+            search_from = size_pos + 8;
+        }
+
+        let scan = scan(&file).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert_eq!(
+            scan.incomplete,
+            Some(ScanIncompleteReason::FallbackNotFound)
+        );
+    }
+
+    #[test]
+    fn validation_tagname_scan_is_charged_in_steps() {
+        // TagName 6400 バイトは 64 バイトあたり 1 歩で 100 歩を消費する。
+        // 必要歩数は Tags1＋Tag1＋SimpleTag 内 TagName tick1＋scan100＋TagString tick1 = 104。
+        let simple = {
+            let mut payload = element(&ID_TAG_NAME, "A".repeat(6400).as_bytes());
+            payload.extend_from_slice(&element(&ID_TAG_STRING, b"v"));
+            element(&ID_SIMPLE_TAG, &payload)
+        };
+        let doc = tag(&simple);
+        let mut steps = MAX_ELEMENT_STEPS - 104;
+        assert!(super::validate_tags(&doc, 0, doc.len(), &mut steps));
+        let mut steps = MAX_ELEMENT_STEPS - 103;
+        assert!(!super::validate_tags(&doc, 0, doc.len(), &mut steps));
+    }
+
+    #[test]
+    fn validation_steps_accumulate_across_segments() {
+        // 各 Segment の候補検証が約60万歩かかる形を2つ並べる。累積で全体予算に
+        // 当たり、2件目の途中で打ち切られて後続の正常 Segment へ進まない。
+        let build_broken_segment = || {
+            let mut tag_payload = Vec::with_capacity(560_000 * 2);
+            for _ in 0..560_000 {
+                tag_payload.extend_from_slice(&[0xEC, 0x80]);
+            }
+            let mut cluster_payload = ID_CLUSTER.to_vec();
+            cluster_payload.extend_from_slice(&vint(usize::MAX / 2, None));
+            cluster_payload.extend_from_slice(&tags(&tag(&tag_payload)));
+            element(
+                &ID_SEGMENT,
+                &unknown_size_element(&ID_CLUSTER, &cluster_payload),
+            )
+        };
+        let mut file = ebml_header("webm");
+        file.extend_from_slice(&build_broken_segment());
+        file.extend_from_slice(&build_broken_segment());
+        file.extend_from_slice(&element(
+            &ID_SEGMENT,
+            &tags(&tag(&simple_tag("PROMPT", "after"))),
+        ));
+        let scan = scan(&file).expect("matroska");
+        assert!(scan.records.is_empty());
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn validate_tags_accepts_exact_remaining_steps_and_rejects_one_less() {
+        let doc = tag(&simple_tag("PROMPT", "v"));
+        // 必要歩数: Tags 直下 Tag 1＋Tag 直下 SimpleTag 1＋SimpleTag 直下 TagName 1
+        // ＋TagString 1＋TagName の 64 バイト換算 1 = 5。
+        let mut steps = MAX_ELEMENT_STEPS - 5;
+        assert!(super::validate_tags(&doc, 0, doc.len(), &mut steps));
+        let mut steps = MAX_ELEMENT_STEPS - 4;
+        assert!(!super::validate_tags(&doc, 0, doc.len(), &mut steps));
+    }
+
+    #[test]
+    fn sanitized_target_type_length_is_cached_per_targets_element() {
+        let build_tag = |target_type: &str, value: &str| {
+            let mut payload =
+                element(&ID_TARGETS, &element(&ID_TARGET_TYPE, target_type.as_bytes()));
+            payload.extend_from_slice(&simple_tag("K", value));
+            tag(&payload)
+        };
+        let segment = tags(&[
+            build_tag(&"A".repeat(100), "v1"),
+            build_tag(&"B".repeat(200), "v2"),
+        ]
+        .concat());
+        crate::record::reset_sanitized_len_calls();
+        let scan = scan(&webm(&segment)).expect("matroska");
+        assert_eq!(bodies(&scan), ["v1", "v2"]);
+        assert_eq!(crate::record::sanitized_len_call_count(), 2);
     }
 
     #[test]
@@ -2063,6 +2228,18 @@ mod tests {
         assert_eq!(walker.covered.len(), 1);
         assert_eq!(walker.covered.get(&5), Some(&12));
         assert!(!walker.overlaps_covered(30, 30));
+
+        // 逆転区間は無視、前任なしの複数区間マージ、包含区間内の空クエリ。
+        let mut walker = super::Walker::new(&[]);
+        walker.cover(10, 20);
+        walker.cover(30, 40);
+        walker.cover(50, 60);
+        walker.cover(30, 20);
+        assert_eq!(walker.covered.len(), 3);
+        walker.cover(20, 55);
+        assert_eq!(walker.covered.len(), 1);
+        assert_eq!(walker.covered.get(&10), Some(&60));
+        assert!(!walker.overlaps_covered(15, 15));
     }
 
     #[test]

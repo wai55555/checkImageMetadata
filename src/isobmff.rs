@@ -781,7 +781,13 @@ impl<'a> Walker<'a> {
             self.block_active,
             "emit_value_precomputed is only called inside handle_ilst"
         );
-        // 不変条件: handle_ilst の block_active=true 内からのみ呼ばれる。
+        debug_assert!(
+            self.block_active,
+            "emit_value_precomputed is only called inside handle_ilst"
+        );
+        // 不変条件: handle_ilst の block_active=true 内からのみ呼ばれる。件数上限の
+        // 判定は block_active に依存せず常に実行する（block_records の増分は
+        // push_record の block_active 条件内なので、経路保証は debug_assert で確認）。
         if self.block_records >= MAX_TAGS_PER_BLOCK {
             self.mark(ScanIncompleteReason::LimitReached);
             return;
@@ -2207,6 +2213,64 @@ mod tests {
         let scan = scan(&file).expect("isobmff");
         // 1 レコード 16 MiB × 4 件で予算 64 MiB。項単位リセットなら 6 件になる。
         assert_eq!(scan.records.len(), 4);
+        assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
+    }
+
+    #[test]
+    fn freeform_sanitized_length_is_cached_per_item() {
+        let mean1 = "m".repeat(100);
+        let mean2 = "n".repeat(200);
+        let file = mdta_file(
+            &["prompt"],
+            vec![
+                freeform_item(&mean1, "", vec![data_atom(1, b"v1")]),
+                freeform_item(&mean2, "", vec![data_atom(1, b"v2")]),
+            ],
+        );
+        crate::record::reset_sanitized_len_calls();
+        let scan = scan(&file).expect("isobmff");
+        assert_eq!(bodies(&scan), ["v1", "v2"]);
+        assert_eq!(crate::record::sanitized_len_call_count(), 2);
+        assert_eq!(scan.records[0].keyword.as_deref(), Some(mean1.as_str()));
+        assert_eq!(scan.records[1].keyword.as_deref(), Some(mean2.as_str()));
+    }
+
+    #[test]
+    fn children_consistency_accepts_exact_remaining_steps() {
+        let bytes = atom(b"free", &[]);
+        let mut steps = MAX_ATOM_STEPS - 1;
+        assert!(super::children_are_consistent(&bytes, 0, bytes.len(), &mut steps));
+        let mut steps = MAX_ATOM_STEPS;
+        assert!(!super::children_are_consistent(&bytes, 0, bytes.len(), &mut steps));
+    }
+
+    #[test]
+    fn fallback_children_validation_accumulates_across_candidates() {
+        let free = atom(b"free", &[]);
+        let mut first_children = Vec::with_capacity(free.len() * 520_000 + 4);
+        for _ in 0..520_000 {
+            first_children.extend_from_slice(&free);
+        }
+        first_children.extend_from_slice(b"junk");
+        let faulty_moov = atom(b"moov", &first_children);
+        let real = atom(
+            b"moov",
+            &atom(
+                b"udta",
+                &iso_meta(vec![
+                    keys_atom(&["prompt"]),
+                    ilst(vec![mdta_item(1, vec![data_atom(1, b"kept")])]),
+                ]),
+            ),
+        );
+        let mut file = ftyp(b"isom");
+        file.extend_from_slice(&4u32.to_be_bytes());
+        file.extend_from_slice(b"junk");
+        file.extend_from_slice(&faulty_moov);
+        file.extend_from_slice(&faulty_moov);
+        file.extend_from_slice(&real);
+        let scan = scan(&file).expect("isobmff");
+        assert!(scan.records.is_empty());
         assert_eq!(scan.incomplete, Some(ScanIncompleteReason::LimitReached));
     }
 
