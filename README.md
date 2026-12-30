@@ -155,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   （`trainedAlgorithmicMedia` 等）だけを持つ画像は、現行ではどのレコードも生成されません
   （分類は空振りする）。対応済みと誤認させる表示は行いません。
 - **PNG の 16 MB 超 XMP／EXIF**: 上記のとおり 0 件（仕様）。
-- **WAV は汎用タグのみ（P1）**: WAV は汎用タグ（`LIST INFO` / `bext` / `id3 ` チャンク）を読みますが、生成キー（`prompt` / `workflow`）の格納は保証していません（2026-12-29 の仕様 Q5 裁定で「汎用タグのみ・P1」へ格下げ。生成キーの実在は未確認のままです。`id3 ` チャンク経路の実物が現れたら再判定します）。
+- **WAV は汎用タグのみ（P1）**: WAV は汎用タグ（`LIST INFO` / `bext` / `id3 ` チャンク）を読みますが、生成キー（`prompt` / `workflow`）の格納は確認できていないため保証していません。`id3 ` チャンク経路の実物が現れたら再判定します。
 - **動画・音声・音楽・GIF の実サンプル検証**: ComfyUI core `SaveVideo`（MP4 / MOV / MKV / WebM）と `SaveAudioAdvanced`（MP3 / FLAC / Opus）は実サンプル由来のゴールデンフィクスチャ（`tests/fixtures/real_samples_20261229/`）で固定しています。VHS の MP4、WAV セーバー実物、MooshieUI 形式の GIF は実物未入手のため合成フィクスチャのみです（詳細は `doc/release-v3.0.0.md`）。
 
 ## ビルド

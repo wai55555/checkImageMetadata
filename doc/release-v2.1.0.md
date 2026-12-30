@@ -84,4 +84,4 @@ cargo build --release --no-default-features --features portable-zlib
 - ライブラリ単体テスト: PNG / JPEG / WebP のレコード順序、未対応形式、0バイトを検証
 - キーワード登録表: 16件
 
-詳細は README と `doc/phase0-baseline.md` を参照してください。
+詳細は README を参照してください。
